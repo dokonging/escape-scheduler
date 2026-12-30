@@ -234,9 +234,9 @@ def test_confirm_then_calculate(monkeypatch):
     at = fresh(GEMINI_API_KEY=KEY)
     assert any("Google AI로 전송되니 개인정보를 적지 마세요" in c.value for c in at.caption)
     ask(at, "21일 오후 1시부터 ...", confirm=False)
-    assert at.session_state["trip"] is None and at.session_state["result"] is None and at.session_state["opt_mode"] == "transit"
+    assert at.session_state["trip"] is None and at.session_state["result"] is None and at.session_state["opt_mode"] == "auto"
     c = card(at)
-    assert {"⏰ 1/21(목) 13:00부터", "🚕 택시", "👥 3명"} <= set(c["changed"]) and "⏰ 1/22(금) 하루 종일" in c["kept"]
+    assert {"⏰ 1/21(목) 13:00부터", "🚕 택시·자차", "👥 3명"} <= set(c["changed"]) and "⏰ 1/22(금) 하루 종일" in c["kept"]
     at.button(key="ai_confirm").click()
     run(at)
     assert at.session_state["trip"]["days"][0] == {"date": D1, "start": "13:00", "end": None}
@@ -244,7 +244,7 @@ def test_confirm_then_calculate(monkeypatch):
     plan = at.session_state["result"]["plans"][0]
     assert plan["_violations"] == [] and [b["name"] for b in plan["days"][1]["themes"]] == ["잉카"]
     assert plan["days"][0]["themes"][0]["start_min"] >= 13 * 60
-    assert "플랜 A" in said(at)   # AI 설명이 실패해도 엔진 결과로 요약한다
+    assert "추천 플랜" in said(at)   # AI 설명이 실패해도 엔진 결과로 요약한다
     assert len(calls) == 1
     # 다른 화면에 다녀와도 조건이 남는다
     at.button(key="open_pick").click()

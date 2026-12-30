@@ -1,6 +1,6 @@
 """app.py — 방탈출 연방 스케줄러 화면 (Streamlit).
 
-화면(ss.view)
+화면(ss.view, 주소의 ?view= 와 같다. 그래서 휴대폰과 브라우저의 뒤로가기로 이전 화면에 돌아온다)
 - chat : 기본 화면. 대화 → 조건 카드(눌러서 바꾸기) → 확인 → 플랜
 - trip / pick : 버튼으로 직접 고르는 화면(날짜 / 지역 → 세부 지역 → 매장 → 테마)
 - admin : 운영진 전용(제보 승인, 세부 지역, 데이터 현황)
@@ -22,7 +22,7 @@ import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "pace", "ai.client", "llm", "ai.parse_request", "ai.agent")
+LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent")
 
 
 def refresh_modules() -> tuple[int, ...]:
@@ -46,6 +46,7 @@ import llm  # noqa: E402
 import pace  # noqa: E402
 import storage as storage_mod  # noqa: E402
 import timetable  # noqa: E402
+import travel  # noqa: E402
 from ai import agent as ai_agent  # noqa: E402
 from ai import client as ai_client  # noqa: E402
 from ai import parse_request as ai_request  # noqa: E402
@@ -53,12 +54,13 @@ from ai import parse_request as ai_request  # noqa: E402
 st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_icon="🔐", layout="centered")
 
 WEEKDAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
-MODE_LABELS = {"transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "🚕 택시"}
+MODE_LABELS = travel.MODE_NAMES
 STYLE_LABELS = pace.STYLE_NAMES
+VIEWS = ("chat", "trip", "pick", "admin")
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
 MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
-OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_same_store": True, "opt_max_plans": 3}
+OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "auto", "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
 OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
 
@@ -101,6 +103,7 @@ CSS = """
 .es-msg.bot .bubble {background: #F1F5F4; color: #1B2024; border-bottom-left-radius: 4px;}
 .es-msg.me {justify-content: flex-end;}
 .es-msg.me .bubble {background: #0B6E5B; color: #FFFFFF; border-bottom-right-radius: 4px;}
+[class*="st-key-plan_btn_"] {margin: -.5rem 0 1rem; padding-left: 1.85rem; box-sizing: border-box;}
 .es-msg .face {font-size: 1.35rem; line-height: 1; padding-bottom: .3rem;}
 [class*="st-key-chips_"] button {text-align: left; height: auto;}
 [class*="st-key-chips_"] {gap: .5rem;}
@@ -220,8 +223,8 @@ def render_plan(plan: dict, ds: dict) -> None:
         stats.append(("⚡ 필요한 패기", f"{plan['total_overlap_min']:.0f}분"))
     show_html(stats_html(stats))
     facts = [STYLE_LABELS[plan.get("_style", "tight")]]
-    if plan.get("min_rest_min") is not None:
-        facts.append(f"테마 사이 가장 짧은 여유 {plan['min_rest_min']:.0f}분")
+    if plan.get("min_move_rest_min") is not None:
+        facts.append(f"매장을 옮길 때 가장 짧은 여유 {plan['min_move_rest_min']:.0f}분")
     facts.append(f"하루 최대 {plan.get('max_per_day') or 0}개")
     show_html(f'<div class="es-sub">{esc(" · ".join(facts))}</div>')
 
@@ -264,10 +267,25 @@ def render_plan(plan: dict, ds: dict) -> None:
         show_html("".join(f'<div class="es-line"><div>{esc(n)}<div class="es-sub">{esc(d)}</div></div><b>{v:.1f}</b></div>' for n, d, v in items))
 
 
+def go(view: str) -> None:
+    """화면을 바꾸고 다시 그린다. 주소가 바뀌므로 뒤로가기가 된다."""
+    st.session_state.view = view
+    if view == "chat":
+        st.query_params.clear()
+    else:
+        st.query_params["view"] = view
+    st.rerun()
+
+
 def init_state() -> None:
     ss = st.session_state
     ss.setdefault("trip", None)        # {"days": [{"date","start","end"}], "style"} · 1단계 완료 전에는 None
-    ss.setdefault("view", "chat")
+    view = st.query_params.get("view", "chat")
+    ss.view = view if view in VIEWS else "chat"
+    ss.setdefault("job", None)         # 말풍선을 먼저 보여 준 뒤에 할 일 {"kind": "message"|"plan"|"explain", "text"}
+    ss.setdefault("plan_no", 0)        # 몇 번째 계산 결과인지(지난 결과의 단추를 숨기는 데 쓴다)
+    ss.setdefault("detail", None)      # 대화에서 자세히 펼친 플랜 번호
+    ss.setdefault("base_plan", 0)      # 말로 고칠 때 기준이 되는 플랜(마지막으로 펼친 것)
     ss.setdefault("known_themes", {})  # 대화에 나온 매장에서 불러온 테마 {id: {"store_id","name","genre","min"}}
     ss.setdefault("pending_texts", []) # 아직 반영되지 않은 요청들(되물음에 이어서 답할 때 함께 읽는다)
     ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None, "pace": 패기(분)}
@@ -391,8 +409,7 @@ def window_text(day: dict) -> str:
 
 def back_to_chat(label: str = "← 대화로 돌아가기") -> None:
     if st.button(label, key="back_chat", type="tertiary"):
-        ss.view = "chat"
-        st.rerun()
+        go("chat")
 
 
 def step_trip() -> None:
@@ -438,11 +455,10 @@ def step_trip() -> None:
     if st.button("다음: 테마 고르기 ➡️", type="primary", width="stretch", key="trip_next"):
         ss.trip = {"days": days, "style": style}
         ss.draft, ss.result, ss.pending_texts = None, None, []
-        ss.view = "pick"
         for item in ss.cart.values():
             if item["day"] and item["day"] > len(days):
                 item["day"] = None
-        st.rerun()
+        go("pick")
 
 
 # ---------------------------------------------------------------------------
@@ -808,6 +824,7 @@ def editor(name: str, state: dict) -> None:
             st.number_input("인원", 1, 10, key=key, **args)
         elif name == "mode":
             st.radio("이동 수단", list(MODE_LABELS), key=key, format_func=MODE_LABELS.get, **args)
+            st.caption("추천: " + travel.AUTO_RULE)
         elif name == "prefer_same_store":
             st.radio("같은 매장 테마", [True, False], key=key, format_func=lambda v: "이어서 배치" if v else "순서 상관없음", **args)
         else:
@@ -844,8 +861,7 @@ def condition_card() -> None:
             if themes:
                 chips("themes", themes, labels, state)
             if st.button("➕ 테마 추가하기", key="open_pick"):
-                ss.view = "pick"
-                st.rerun()
+                go("pick")
             st.markdown("**⚙️ 조건** · 눌러서 바꾸기")
             chips("kept", [n for n in kept if n not in themes], labels, state)
         if ss.get("edit_note"):
@@ -856,17 +872,16 @@ def condition_card() -> None:
             if st.button(label, type="primary", width="stretch", key="ai_confirm"):
                 say("assistant", "✅ 반영했어요\n" + "\n".join(labels[n] for n in changed))
                 apply_draft(draft)
-                if left:
-                    plan_now()
-                else:
-                    ss.view = "pick"
+                if not left:
+                    go("pick")
+                ss.job = {"kind": "plan"}
                 st.rerun()
         if draft and st.button("✖️ 취소", width="stretch", key="ai_cancel"):
             ss.draft, ss.pending_texts, ss.edit_note = None, [], None
             st.rerun()
         if not draft and left and not ss.result:
             if st.button("🔍 이 조건으로 일정 계산하기", type="primary", width="stretch", key="run_btn"):
-                plan_now()
+                ss.job = {"kind": "plan"}
                 st.rerun()
 
 
@@ -906,8 +921,8 @@ def apply_draft(draft: dict) -> None:
 # ---------------------------------------------------------------------------
 # 대화
 # ---------------------------------------------------------------------------
-def say(role: str, text: str) -> None:
-    ss.chat = [*ss.chat, {"role": role, "text": text}][-30:]
+def say(role: str, text: str, **extra) -> None:
+    ss.chat = [*ss.chat, {"role": role, "text": text, **extra}][-30:]
 
 
 def base_plan(n: int) -> int:
@@ -915,22 +930,59 @@ def base_plan(n: int) -> int:
     return value if isinstance(value, int) and 0 <= value < n else 0
 
 
+def show_plans() -> None:
+    """방금 계산한 결과를 대화에 올린다. 플랜마다 말풍선 하나이고, 자세한 일정은 단추를 눌러야 펼쳐진다."""
+    result, summary = ss.result, ai_agent.summarize(ss.result)
+    notes = [f"⚠️ {w}" if not w.startswith("🌿") else w for w in summary.get("warnings") or result.get("warnings") or []]
+    if not summary.get("plans"):
+        say("assistant", "\n".join([ai_agent.name_with_store(ai_agent.plain_summary(summary), ai_context()), *notes]))
+        return
+    if result.get("_refs"):
+        notes.append("🕒 아직 예약이 열리지 않은 날은 같은 요일 시간표로 계산했어요. 예약이 열리면 다시 확인하세요. (" + ", ".join(result["_refs"]) + ")")
+    say("assistant", "\n".join([f"🏆 추천 플랜 {len(summary['plans'])}개를 찾았어요.", *notes]), no=ss.plan_no, plans=[ai_agent.plan_text(p) for p in summary["plans"]])
+
+
 def plan_now() -> None:
-    """지금 조건으로 계산하고 결과를 대화에 설명한다."""
-    with st.spinner("🧩 일정을 맞추는 중입니다"):
-        run_schedule()
-        ss.base_plan = 0
-        summary = ai_agent.summarize(ss.result)
-        text = ai_agent.name_with_store(ai_agent.plain_summary(summary), ai_context())
-        if has_ai_key():
-            try:
-                text = talk(ai_agent.EXPLAIN, ss.chat) or text
-            except ai_client.AIError:
-                pass   # AI 를 못 쓰면 엔진 결과로 만든 요약을 보여 준다
+    """지금 조건으로 계산해 대화에 올린다. AI 의 한마디는 플랜을 먼저 보여 준 뒤에 붙인다."""
+    run_schedule()
+    show_plans()
+    plans = ss.result.get("plans") or []
+    if has_ai_key() and len(plans) != 1:
+        ss.job = {"kind": "explain"}
+
+
+def explain_now() -> None:
+    ok, before = bool(ss.result and ss.result.get("ok")), ss.draft
+    try:
+        text = talk(ai_agent.EXPLAIN if ok else ai_agent.EXPLAIN_FAIL, ss.chat, fallback=False)
+    except ai_client.AIError:
+        return   # 플랜은 이미 보여 주었으니 AI 를 못 써도 조용히 넘어간다
+    if ok:
+        ss.draft = before   # 플랜을 비교하는 말이 조건을 바꾸지는 않는다
+    if text:
         say("assistant", text)
 
 
-def talk(text: str, history: list[dict]) -> str:
+def run_job() -> None:
+    """말풍선을 먼저 그린 다음 실행에서 할 일을 한다. 중간에 끊기면 한 번만 다시 한다."""
+    job = ss.job
+    job["tries"] = job.get("tries", 0) + 1
+    ss.job = None if job["kind"] == "explain" else job   # 비교하는 말은 끊기면 다시 하지 않는다
+    if job["tries"] > 2:
+        ss.job = None
+        say("assistant", "⚠️ 요청을 끝까지 처리하지 못했습니다. 다시 보내 주세요.")
+    elif job["kind"] == "message":
+        send_message(job["text"])
+    elif job["kind"] == "plan":
+        plan_now()
+    else:
+        explain_now()
+    if ss.job is job:
+        ss.job = None
+    st.rerun()
+
+
+def talk(text: str, history: list[dict], fallback: bool = True) -> str:
     """AI 와 한 번 주고받고 답을 돌려준다. 변경안이 나오면 조건 카드에 띄운다."""
 
     def calculate() -> dict:
@@ -950,9 +1002,10 @@ def talk(text: str, history: list[dict]) -> str:
         key=str(secrets.get("GEMINI_API_KEY") or "").strip(),
         model=str(secrets.get("GEMINI_MODEL") or "") or None,
         allow=lambda: ai_limit().take(today_kst()),
+        fallback=fallback,
     )
     ss.draft = box.draft
-    return "\n".join([reply, *(f"❓ {n}" for n in box.notes if n not in reply)])
+    return "\n".join([*([reply] if reply else []), *(f"❓ {n}" for n in box.notes if n not in reply)])
 
 
 def read_request(text: str) -> str:
@@ -980,16 +1033,19 @@ def read_request(text: str) -> str:
 
 
 def send_message(text: str) -> None:
-    history = list(ss.chat)
-    say("user", text)
+    history = ss.chat[:-1]   # 마지막은 방금 보낸 말이다
     if ss.counts["ask"] >= MAX_ASKS:
         say("assistant", "이번 접속에서 쓸 수 있는 대화 횟수를 넘었습니다. 조건은 아래에서 눌러서 바꿀 수 있습니다.")
         return
     ss.counts["ask"] += 1
     load_mentioned(text)
     if ss.trip and has_ai_key():
+        no = ss.plan_no
         try:
-            say("assistant", talk(text, history))
+            reply = talk(text, history)
+            if ss.plan_no != no:   # 대화 중에 다시 계산했으면 플랜부터 보여 준다
+                show_plans()
+            say("assistant", reply)
             return
         except ai_client.AIError as exc:
             say("assistant", f"⚠️ {exc} 조건은 아래에서 눌러서 바꿀 수 있습니다.")
@@ -1010,9 +1066,42 @@ def show_bubble(role: str, text: str) -> None:
         st.markdown(f'<div class="es-msg bot" role="note" aria-label="도우미 말"><span class="face">🤖</span><div class="bubble">{body}</div></div>', unsafe_allow_html=True)
 
 
+JOB_TEXT = {"message": "💭 읽고 있어요…", "plan": "🧩 시간표를 확인하고 일정을 맞추고 있어요…", "explain": "💭 플랜을 비교하고 있어요…"}
+
+
+def toggle_detail(i: int) -> None:
+    ss.detail = None if ss.detail == i else i
+    ss.base_plan = i
+
+
+def plan_bubbles(m: dict) -> None:
+    """플랜 요약 말풍선과 '자세히 보기'. 다시 계산하면 지난 결과는 한 줄로 줄인다."""
+    plans = (ss.result or {}).get("plans") or []
+    if m["no"] != ss.plan_no or len(plans) != len(m["plans"]):
+        show_bubble("assistant", m["text"].split("\n")[0] + " (지난 결과)")
+        return
+    show_bubble("assistant", m["text"])
+    for i, text in enumerate(m["plans"]):
+        show_bubble("assistant", text)
+        opened = ss.detail == i
+        with st.container(key=f"plan_btn_{i}"):
+            st.button(f"🔼 {plans[i]['label']} 접기" if opened else f"🔎 {plans[i]['label']} 자세히 보기", key=f"detail_{i}", on_click=toggle_detail, args=(i,))
+        if opened:
+            with st.container(border=True, key="plan_detail"):
+                render_plan(plans[i], dataset)
+
+
 def chat_view() -> None:
-    for m in [{"role": "assistant", "text": GREETING}, *ss.chat[-8:]] if len(ss.chat) <= 8 else ss.chat[-8:]:
-        show_bubble(m["role"], m["text"])
+    shown = ss.chat[-10:]
+    for m in [{"role": "assistant", "text": GREETING}, *shown] if len(ss.chat) <= 10 else shown:
+        if m.get("plans"):
+            plan_bubbles(m)
+        else:
+            show_bubble(m["role"], m["text"])
+    if ss.job:
+        show_bubble("assistant", JOB_TEXT[ss.job["kind"]])
+        if ss.job["kind"] != "explain":
+            run_job()
     condition_card()
     plans = (ss.result or {}).get("plans") or []
     started = bool(ss.trip or ss.draft)
@@ -1022,22 +1111,21 @@ def chat_view() -> None:
             placeholder="예: 두 번째 테마 빼고 더 여유 있게 해 줘" if ss.trip else "더하거나 바꿀 것이 있으면 이어서 적어 주세요." if ss.draft else EXAMPLES,
         )
         if len(plans) > 1:
-            st.caption(f"지금 보고 있는 {plans[base_plan(len(plans))]['label']} 기준으로 고칩니다.")
+            st.caption(f"✏️ {plans[base_plan(len(plans))]['label']} 기준으로 고칩니다. 다른 플랜을 자세히 보면 기준이 바뀝니다.")
         sent = st.form_submit_button("💬 보내기" if started else "✨ 이대로 일정 짜기", type="secondary" if started else "primary", width="stretch")
         if has_ai_key():
             st.caption("🔒 입력한 내용은 Google AI로 전송되니 개인정보를 적지 마세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다.")
         else:
             st.caption("지금은 AI가 꺼져 있어 날짜, 테마 이름, 인원, 시간처럼 간단한 표현만 읽습니다.")
     if sent and text.strip():
-        with st.spinner("💭 생각하는 중입니다"):
-            send_message(text.strip())
+        say("user", text.strip())   # 내 말풍선부터 보여 주고 처리는 다음 실행에서 한다
+        ss.job = {"kind": "message", "text": text.strip()}
         st.rerun()
     with st.container(horizontal=True, key="chat_tools"):
         if not started and st.button("🖱️ 직접 고르기", key="open_manual"):
-            ss.view = "trip"
-            st.rerun()
+            go("trip")
         if (ss.trip or ss.chat) and st.button("🔄 처음부터 다시", key="reset", type="tertiary"):
-            ss.trip, ss.draft, ss.result, ss.edit_note = None, None, None, None
+            ss.trip, ss.draft, ss.result, ss.edit_note, ss.job = None, None, None, None, None
             ss.cart, ss.chat, ss.pending_texts = {}, [], []
             for key, value in OPT_DEFAULTS.items():
                 ss[key] = value
@@ -1081,10 +1169,8 @@ def step_pick() -> None:
         names = ", ".join(full_name(c["name"], (stores_by_id.get(c["store_id"]) or {}).get("name")) for c in ss.cart.values())
         show_html(f'<b>🧺 담은 테마 {len(ss.cart)}개</b><div class="es-sub">{esc(names)}</div>')
         if st.button("✅ 다 골랐어요, 일정 계산하기", type="primary", width="stretch", key="pick_done"):
-            ss.view = "chat"
-            ss.draft = None
-            plan_now()
-            st.rerun()
+            ss.draft, ss.job = None, {"kind": "plan"}
+            go("chat")
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1303,7 @@ def register_store() -> None:
 # 계산과 결과
 # ---------------------------------------------------------------------------
 def run_schedule() -> None:
+    ss.plan_no, ss.detail, ss.base_plan = ss.plan_no + 1, None, 0
     days = ss.trip["days"]
     loaded = load_many(list(dict.fromkeys(c["store_id"] for c in ss.cart.values())))
     current = {t["id"]: t for items, _ in loaded.values() for t in items}
@@ -1229,16 +1316,18 @@ def run_schedule() -> None:
         return
     ds = {**dataset, "themes": list(current.values())}
     resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
+    relaxed = ss.trip["style"] == "relaxed"
     base = dict(
-        mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
+        mode="transit" if ss.opt_mode == "auto" else ss.opt_mode, players=ss.opt_players, time_limit_s=1.5,
+        max_plans=5 if relaxed else ss.opt_max_plans,   # 여유로운 일정은 넉넉히 받아 고르게 나눈 것부터 고른다
         prefer_same_store=ss.opt_same_store,
     )
     variants = pace.style_steps(ss.trip["style"], len(selected), len(days))
-    min_gap = 0
     # 종료 시각을 비운 날은 이른 마감부터 시도해 필요 이상으로 늦어지지 않게 한다
     open_ended = any(not d["end"] for d in days)
     result: dict = {}
-    for extra, note in variants:
+    for per_day, rest, note in variants:
+        planner = travel.Planner(resolver, ss.opt_mode, rest)
         for limit in ("23:00", "25:00", "28:00") if open_ended else ("23:00",):
             payload = []
             for d in days:
@@ -1246,18 +1335,20 @@ def run_schedule() -> None:
                 if not end:
                     end = limit if engine.parse_clock(limit) - engine.parse_clock(start) >= 60 else "28:00"
                 payload.append({"date": d["date"], "earliest": start, "latest": end})
-            result = engine.schedule(selected, payload, dataset=ds, options=engine.ScheduleOptions(**base, **extra), travel_time_fn=resolver)
+            result = engine.schedule(selected, payload, dataset=ds, options=engine.ScheduleOptions(**base, max_themes_per_day=per_day), travel_time_fn=planner)
             if result.get("ok"):
                 break
         if result.get("ok"):
-            min_gap = extra.get("min_gap_min", 0)
+            if relaxed:
+                result["plans"], even = pace.balanced_first(result["plans"], ss.opt_max_plans)
+                note = note or ("" if even else "정한 날짜와 시간표 때문에 날짜별 테마 수를 고르게 맞추지는 못했습니다.")
             if note:
                 result.setdefault("warnings", []).append("🌿 " + note)
             break
     refs: dict[str, list[str]] = {}
     for plan in result.get("plans") or []:
-        plan["_violations"] = engine.validate_plan(plan, ds, travel_time_fn=resolver)
-        pace.restore(plan, paces, min_gap)
+        plan["_violations"] = engine.validate_plan(plan, ds, travel_time_fn=planner)
+        pace.restore(plan, paces, planner.buffer, planner.chosen)
         plan["_violations"] += pace.check(plan)
         plan["_style"] = ss.trip["style"]
         plan["_live"] = []
@@ -1278,39 +1369,6 @@ def run_schedule() -> None:
     ss.result = result
 
 
-def show_result() -> None:
-    result = ss.result
-    if not result:
-        return
-    if not result.get("ok"):
-        st.subheader("😢 조건에 맞는 일정이 없습니다")
-        diag = result.get("diagnostics") or {}
-        if diag.get("reason"):
-            st.error(diag["reason"])
-        for inf in diag.get("infeasible_themes") or []:
-            st.markdown("- " + plain(ai_agent.name_with_store(f"{inf['name']}: {inf['reason']}", ai_context())))
-        for w in result.get("warnings") or []:
-            st.warning(w)
-        st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 위 조건에서 시간을 넓히거나 하루 늘리기")
-        return
-    plans = result["plans"]
-    st.subheader(f"🏆 추천 플랜 {len(plans)}개")
-    for w in result.get("warnings") or []:
-        st.warning(w)
-    if result.get("_refs"):
-        st.info("🕒 아직 예약이 열리지 않은 날은 같은 요일 시간표로 계산했습니다. 예약이 열리면 다시 확인하세요. (" + ", ".join(result["_refs"]) + ")")
-    if len(plans) > 1:
-        if ss.get("base_plan") not in range(len(plans)):
-            ss.base_plan = 0
-        rows = []
-        for plan in plans:
-            ends = ", ".join(f"{d['date_label']} {d['end']}" for d in plan["days"] if d["themes"])
-            rows.append(f'<div class="es-line"><div><b>{esc(plan["label"])}</b><div class="es-sub">{esc(ends)} 종료</div></div><div>⏳ 대기 {plan["total_wait_min"]:.0f}분</div></div>')
-        show_html("".join(rows))
-        st.pills("볼 플랜", range(len(plans)), format_func=lambda i: plans[i]["label"], key="base_plan", required=True)
-    render_plan(plans[base_plan(len(plans))], dataset)
-
-
 # ---------------------------------------------------------------------------
 # 화면
 # ---------------------------------------------------------------------------
@@ -1323,7 +1381,8 @@ def usage() -> None:
     with st.expander("ℹ️ 사용법과 데이터 출처"):
         st.markdown(
             """
-- 🏃 **바쁜 일정**: 테마 사이에 이동시간만 두고 이어서 합니다. 🌿 **여유로운 일정**: 이동시간을 빼고 30분 이상 쉬고, 테마를 날짜별로 고르게 나눕니다.
+- 🏃 **바쁜 일정**: 테마 사이에 이동시간만 두고 이어서 합니다. 🌿 **여유로운 일정**: 같은 매장에서는 이어서 하고, 매장을 옮길 때만 이동시간 외에 30분 이상 더 둡니다. 테마는 날짜별로 고르게 나눕니다.
+""" + f"- 🧭 **이동수단 추천**: {travel.AUTO_RULE}" + """
 - 🟢 **예약 가능**: 매장 예약 페이지에서 지금 비어 있는 시각입니다. 30분마다 새로 확인합니다.
 - 🕒 **같은 요일 기준**: 아직 예약이 열리지 않은 날은 열려 있는 같은 요일의 시간표를 씁니다.
 - 📋 **저장된 시간표**: 자동 조회를 허용하지 않는 매장은 사람이 확인해 둔 시간표를 씁니다.
@@ -1339,8 +1398,7 @@ def usage() -> None:
 # ===========================================================================
 def admin_view() -> None:
     if st.button("← 일정 짜기로 돌아가기", key="back_main", type="tertiary"):
-        ss.view = "chat"
-        st.rerun()
+        go("chat")
     st.subheader("🔐 운영진")
     admin_pw = str(secrets.get("ADMIN_PASSWORD") or "").strip()
     if not admin_pw or admin_pw == "change-me":
@@ -1539,8 +1597,8 @@ elif ss.view == "pick":
     step_pick()
 else:
     chat_view()
-    show_result()
     usage()
     if st.button("🔐 운영진", key="open_admin", type="tertiary"):
-        ss.view = "admin"
-        st.rerun()
+        go("admin")
+    if ss.job:   # 플랜을 비교하는 말: 화면을 다 그린 뒤에 물어본다
+        run_job()

@@ -183,7 +183,7 @@ def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
     second = [b["theme_id"] for d in before["days"] for b in d["themes"]][1]
 
     def ai(prompt, system, tools, execute, key, model=None, allow=None):
-        if "확인했고" in prompt:
+        if "앱이 방금 계산" in prompt:
             return "말씀하신 대로 줄인 일정입니다."
         assert f'"no": 2, "id": "{second}"' in prompt
         out = execute("change_conditions", {"excluded_theme_ids": [second], "style": "relaxed"})
@@ -195,7 +195,7 @@ def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
     assert second in at.session_state["cart"] and at.session_state["result"]["plans"][0] is not None   # 확인 전에는 그대로
     assert at.session_state["trip"]["style"] == "tight"
     c = card(at)
-    assert len(c["changed"]) == 2 and "🌿 여유로운 일정 · 30분 이상 쉬기" in c["changed"] and "👥 2명" in c["kept"]
+    assert len(c["changed"]) == 2 and "🌿 여유로운 일정 · 옮길 때 넉넉히, 날짜별로 고르게" in c["changed"] and "👥 2명" in c["kept"]
     at.button(key="ai_confirm").click()
     run(at)
     assert second not in at.session_state["cart"] and at.session_state["trip"]["style"] == "relaxed"
@@ -235,7 +235,7 @@ def test_infeasible_result_offers_ai_alternative_as_a_card(monkeypatch):
     at = planned(*THEMES)
 
     def ai(prompt, system, tools, execute, key, model=None, allow=None):
-        if "확인했고" in prompt:
+        if "앱이 방금 계산" in prompt:
             if '"status": "맞는 일정이 없음"' not in prompt:
                 return "이번에는 일정이 나왔습니다."
             execute("change_conditions", {"every_day": {"latest": "22:00"}})
@@ -265,7 +265,7 @@ def test_waiting_card_is_given_to_ai_and_blocks_calculation(monkeypatch):
 
     monkeypatch.setattr(client, "run_tools", ai)
     send(at, "시간도 좀")
-    assert card(at)["changed"] == ["🚕 택시"]   # 되묻기만 했으면 눌러 둔 변경은 남는다
+    assert card(at)["changed"] == ["🚕 택시·자차"]   # 되묻기만 했으면 눌러 둔 변경은 남는다
 
 
 def test_rejected_values_are_always_told(monkeypatch):
@@ -310,3 +310,34 @@ def test_card_is_dropped_and_modules_reload_when_code_changes():
     run(at)
     assert at.session_state["draft"] is None and isinstance(llm.STYLES, dict)
     assert any("업데이트" in t.value for t in at.toast)
+
+
+def test_my_bubble_is_drawn_before_ai_answers(monkeypatch):
+    at = planned(*THEMES)
+    seen = []
+
+    def ai(*a, **k):
+        import streamlit as st
+        seen.append((st.session_state["chat"][-1]["text"], st.session_state["job"]["kind"]))
+        return "어느 날을 말씀하시나요?"
+
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "시간 좀 바꿔 줘")
+    assert seen == [("시간 좀 바꿔 줘", "message")] and at.session_state["job"] is None
+    assert [m["role"] for m in at.session_state["chat"][-2:]] == ["user", "assistant"]
+
+
+def test_comparison_comes_after_plans_and_never_invents_times(monkeypatch):
+    replies = ["플랜 A는 대기가 짧습니다.", "플랜 A는 23:59에 끝납니다."]
+    for reply in replies:
+        monkeypatch.setattr(client, "run_tools", lambda *a, _r=reply, **k: _r)
+        chat = planned(*THEMES).session_state["chat"]
+        assert "플랜" in chat[0]["text"] and chat[0]["plans"]
+        assert [m["text"] for m in chat[1:]] == ([reply] if reply == replies[0] else [])   # 근거 없는 시각이면 말하지 않는다
+
+
+def test_interrupted_job_stops_after_one_retry():
+    at = planned(*THEMES)
+    at.session_state["job"] = {"kind": "message", "text": "x", "tries": 2}
+    run(at)
+    assert at.session_state["job"] is None and "다시 보내 주세요" in at.session_state["chat"][-1]["text"]

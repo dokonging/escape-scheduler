@@ -41,7 +41,7 @@ SCHEMA = _object(
         "trip_dates": {"type": "array", "items": {"type": "string"}, "description": "여행 날짜를 새로 정했을 때만 전체 날짜 YYYY-MM-DD"},
         "every_day": _object(_WINDOW),
         "days": {"type": "array", "items": _object({"date": {"type": "string"}, **_WINDOW})},
-        "mode": {"type": ["string", "null"], "enum": ["walk", "transit", "taxi", None]},
+        "mode": {"type": ["string", "null"], "enum": ["auto", "walk", "transit", "taxi", None], "description": "auto 는 앱이 매장마다 추천, taxi 는 택시 또는 자차"},
         "players": {"type": ["integer", "null"]},
         "prefer_same_store": {"type": ["boolean", "null"]},
         "max_plans": {"type": ["integer", "null"]},
@@ -296,10 +296,10 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             draft["options"][key] = value
         else:
             draft["rejected"].append(f"{message} 사이여야 합니다.")
-    if raw.get("mode") in ("walk", "transit", "taxi"):
+    if raw.get("mode") in ("auto", "walk", "transit", "taxi"):
         draft["options"]["mode"] = raw["mode"]
     elif raw.get("mode"):
-        draft["rejected"].append("이동 수단은 도보, 대중교통, 택시만 고를 수 있습니다.")
+        draft["rejected"].append("이동 수단은 추천, 도보, 대중교통, 택시·자차 중에서 고를 수 있습니다.")
     if isinstance(raw.get("prefer_same_store"), bool):
         draft["options"]["prefer_same_store"] = raw["prefer_same_store"]
     if raw.get("style") in ("tight", "relaxed"):

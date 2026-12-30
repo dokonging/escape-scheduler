@@ -12,14 +12,14 @@ from typing import Any, Mapping
 import engine
 
 MAX_PACE = 20
-REST_MIN = 30        # 여유로운 일정: 테마 사이에 이동시간을 빼고 이만큼 쉰다
-REST_FALLBACK = 15   # 맞는 일정이 없을 때 한 번 낮춰 보는 값
+MOVE_REST = 30       # 여유로운 일정: 매장을 옮길 때 이동시간 외에 더 두는 시간
+MOVE_REST_LOW = 15   # 맞는 일정이 없을 때 한 번 낮춰 보는 값
 
 STYLE_NAMES = {"tight": "🏃 바쁜 일정", "relaxed": "🌿 여유로운 일정"}
-STYLE_SHORT = {"tight": "쉬는 시간 없이", "relaxed": f"{REST_MIN}분 이상 쉬기"}
+STYLE_SHORT = {"tight": "이동시간만 두고 이어서", "relaxed": "옮길 때 넉넉히, 날짜별로 고르게"}
 STYLE_RULES = {
-    "tight": "테마 사이에 이동시간만 두고, 하루에 할 수 있는 만큼 이어서 합니다.",
-    "relaxed": f"테마 사이에 이동시간을 빼고 {REST_MIN}분 이상 쉬고, 테마를 날짜별로 고르게 나눕니다.",
+    "tight": "매장을 옮길 때 이동시간만 두고, 하루에 할 수 있는 만큼 이어서 합니다.",
+    "relaxed": f"같은 매장에서는 이어서 하고, 매장을 옮길 때는 이동시간 외에 {MOVE_REST}분 이상 더 둡니다. 테마는 날짜별로 고르게 나눕니다.",
 }
 
 
@@ -28,17 +28,31 @@ def per_day(n_themes: int, n_days: int) -> int:
     return -(-n_themes // max(n_days, 1))
 
 
-def style_steps(style: str, n_themes: int, n_days: int) -> list[tuple[dict[str, int], str]]:
-    """엔진에 차례로 넣어 볼 (옵션, 기준을 못 지켰을 때 알릴 말)."""
+def style_steps(style: str, n_themes: int, n_days: int) -> list[tuple[int, int, str]]:
+    """차례로 시도할 (하루 최대 테마 수, 옮길 때 여유, 기준을 못 지켰을 때 알릴 말). 0 은 제한 없음."""
     if style != "relaxed":
-        return [({}, "")]
+        return [(0, 0, "")]
     limit = per_day(n_themes, n_days)
     return [
-        ({"min_gap_min": REST_MIN, "max_themes_per_day": limit}, ""),
-        ({"min_gap_min": REST_MIN}, f"하루 {limit}개로 나누면 맞는 일정이 없어, {REST_MIN}분 휴식만 지켰습니다."),
-        ({"min_gap_min": REST_FALLBACK}, f"{REST_MIN}분씩 쉬는 일정이 없어, 휴식을 {REST_FALLBACK}분으로 줄였습니다."),
-        ({}, "쉬면서 할 수 있는 일정이 없어, 이동시간만 두고 맞췄습니다."),
+        (limit, MOVE_REST, ""),
+        (limit, MOVE_REST_LOW, f"매장을 옮길 때 {MOVE_REST}분씩 여유를 두면 맞는 일정이 없어, {MOVE_REST_LOW}분으로 줄였습니다."),
+        (0, MOVE_REST_LOW, f"날짜별로 고르게 나누면 맞는 일정이 없어, 매장을 옮길 때 {MOVE_REST_LOW}분 여유만 지켰습니다."),
+        (0, 0, "여유를 두면 맞는 일정이 없어, 이동시간만 두고 맞췄습니다."),
     ]
+
+
+def balanced_first(plans: list[dict[str, Any]], keep: int) -> tuple[list[dict[str, Any]], bool]:
+    """날짜별 테마 수 차이가 1개 이하인 플랜이 있으면 그것만 남기고 이름을 다시 붙인다. (플랜, 고르게 나눴는지)"""
+    def spread(plan: Mapping[str, Any]) -> int:
+        counts = [len(d["themes"]) for d in plan["days"]]
+        return max(counts) - min(counts)
+
+    even = [p for p in plans if spread(p) <= 1]
+    out = (even or plans)[:keep]
+    for i, plan in enumerate(out):
+        plan["plan_id"] = "ABCDEFGHIJ"[i]
+        plan["label"] = f"플랜 {plan['plan_id']}"
+    return out, bool(even)
 
 
 def shorten(theme: Mapping[str, Any], minutes: int) -> dict[str, Any]:
@@ -49,9 +63,13 @@ def shorten(theme: Mapping[str, Any], minutes: int) -> dict[str, Any]:
     return out
 
 
-def restore(plan: dict[str, Any], paces: Mapping[str, int], min_gap: int = 0) -> None:
-    """엔진 결과의 끝나는 시각을 원래대로 돌리고 need_early 를 채운다. 플랜을 그 자리에서 고친다."""
-    total_wait, total_need, rests = 0.0, 0.0, []
+def restore(plan: dict[str, Any], paces: Mapping[str, int], buffer: int = 0, chosen: Mapping[frozenset, tuple[str, float]] | None = None) -> None:
+    """엔진에 맞춰 넣었던 값을 원래대로 돌린다. 플랜을 그 자리에서 고친다.
+
+    - 패기로 줄인 소요시간 → 원래 끝나는 시각과 need_early
+    - 옮길 때 더한 여유(buffer) → 실제 이동시간과 이동수단
+    """
+    total_wait, total_need, rests, move_rests, moves = 0.0, 0.0, [], [], []
     for day in plan["days"]:
         prev, travel = None, None
         for b in day["blocks"]:
@@ -62,14 +80,19 @@ def restore(plan: dict[str, Any], paces: Mapping[str, int], min_gap: int = 0) ->
             pace = int(paces.get(b["theme_id"]) or 0)
             b.update(pace=pace, need_early=0, end_min=b["end_min"] + pace, duration_min=b["duration_min"] + pace)
             if prev:
-                move = float(b["travel_before_min"] or 0)
+                moved = travel is not None
+                mode, move = (chosen or {}).get(frozenset((prev["store_id"], b["store_id"])), (travel.get("mode"), float(b["travel_before_min"] or 0) - buffer)) if moved else (None, 0.0)
+                b["travel_before_min"] = move
                 spare = b["start_min"] - prev["end_min"] - move           # 원래 시각에 끝났을 때 남는 시간
-                prev["need_early"] = max(0, round(min_gap - spare))
+                prev["need_early"] = max(0, round((buffer if moved else 0) - spare))
                 rest = max(0.0, spare + prev["need_early"])
                 b["wait_before_min"], b["rest_before_min"], b["overlap_before_min"] = rest, rest, 0.0
                 total_wait += rest
                 rests.append(rest)
-                if travel:
+                if moved:
+                    move_rests.append(rest)
+                    moves.append({"mode": mode, "minutes": move})
+                    travel.update(mode=mode, minutes=move)
                     leave = prev["end_min"] - prev["need_early"]
                     travel.update(start_min=leave, end_min=round(leave + move), start=engine.format_clock(leave), end=engine.format_clock(leave + move))
                 _label_end(prev)
@@ -84,6 +107,8 @@ def restore(plan: dict[str, Any], paces: Mapping[str, int], min_gap: int = 0) ->
         day["themes"] = [done[t["theme_id"]] for t in day["themes"]]
     plan["total_wait_min"], plan["total_overlap_min"] = total_wait, total_need
     plan["min_rest_min"] = min(rests) if rests else None
+    plan["min_move_rest_min"] = min(move_rests) if move_rests else None
+    plan["moves"] = moves
     plan["max_per_day"] = max((len(d["themes"]) for d in plan["days"]), default=0)
 
 

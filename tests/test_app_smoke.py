@@ -138,13 +138,17 @@ def test_first_request_card_then_plan():
     assert any("처음 입력받은 조건" in m.value for m in at.markdown)
     c = card(at)
     assert "📅 1/21(목)~1/22(금) 1박 2일" in c["changed"] and "➕ 잉카 (지구별방탈출 대구점) · 1/22(금)" in c["changed"]
-    assert "🚌 대중교통" in c["kept"] and "🏃 바쁜 일정 · 쉬는 시간 없이" in c["kept"]
+    assert "🧭 이동수단 추천" in c["kept"] and "🏃 바쁜 일정 · 이동시간만 두고 이어서" in c["kept"]
     assert [who for who, _ in bubbles(at)] == ["bot", "me", "bot"]   # 도우미는 왼쪽, 나는 오른쪽
     assert at.session_state["trip"] is None and at.session_state["cart"] == {} and at.session_state["result"] is None   # 확인 전에는 그대로
     at.button(key="ai_confirm").click()
     run(at)
     assert len(at.session_state["cart"]) == 7 and at.session_state["cart"]["earth_inca"]["day"] == 2
-    assert any(s.value == "🏆 추천 플랜 3개" for s in at.subheader)
+    texts = [html for _, html in bubbles(at)]
+    assert any("추천 플랜 3개를 찾았어요" in x for x in texts) and all(any(f"🏆 플랜 {n}<br>" in x for x in texts) for n in "ABC")
+    assert not any("모두 지킨 일정입니다" in m.value for m in at.markdown)   # 단추를 누르기 전에는 자세한 일정이 없다
+    at.button(key="detail_0").click()
+    run(at)
     assert len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value]) == 1
     assert len([m for m in at.markdown if "<b>462,000원</b>" in m.value]) == 1
     opens = [m.value for m in at.markdown if 'class="es-open"' in m.value and "1/21(목) " in m.value and "예약 오픈" not in m.value]
@@ -176,7 +180,7 @@ def test_kept_condition_can_be_changed_by_clicking():
     # 이미 짠 일정에서 눌러 바꾸면 '바뀌는 조건'으로 올라가고, 원래 값으로 돌리면 사라진다
     at.radio(key="ed_style").set_value("relaxed")
     run(at)
-    assert any("바뀌는 조건" in m.value for m in at.markdown) and card(at)["changed"] == ["🌿 여유로운 일정 · 30분 이상 쉬기"]
+    assert any("바뀌는 조건" in m.value for m in at.markdown) and card(at)["changed"] == ["🌿 여유로운 일정 · 옮길 때 넉넉히, 날짜별로 고르게"]
     at.radio(key="ed_style").set_value("tight")
     run(at)
     assert at.session_state["draft"] is None and at.session_state["result"]["ok"]
@@ -227,7 +231,7 @@ def test_follow_up_before_confirm_keeps_earlier_words_and_clicks():
     run(at)
     ask(at, "만찬은 빼고 택시로. 오후 2시부터", confirm=False)
     c = card(at)["changed"]
-    assert {f"➕ 접견 {DG}", "👥 4명", "🚕 택시", "⏰ 14:00부터"} <= set(c) and not any("만찬" in x for x in c)
+    assert {f"➕ 접견 {DG}", "👥 4명", "🚕 택시·자차", "⏰ 14:00부터"} <= set(c) and not any("만찬" in x for x in c)
 
 
 def test_reset_starts_over():
@@ -255,7 +259,7 @@ def test_region_area_store_theme_click_flow():
     at.button(key="pick_done").click()
     run(at)
     assert at.session_state["result"]["ok"] and at.session_state["view"] == "chat"
-    assert any("같은 요일 시간표" in i.value for i in at.info)
+    assert any("같은 요일 시간표" in html for _, html in bubbles(at))
 
 
 def test_day_window_on_manual_screen():
@@ -276,8 +280,10 @@ def test_relaxed_style_spreads_themes():
     at = ask(start(style="relaxed"), "대구 접견, 만찬, 잉카, 펭귄키우기")
     for plan in at.session_state["result"]["plans"]:
         assert [d["theme_count"] for d in plan["days"]] == [2, 2] and plan["_violations"] == []
-        assert plan["min_rest_min"] >= pace.REST_MIN and plan["max_per_day"] == 2
-    assert any("테마 사이 가장 짧은 여유" in m.value and "하루 최대 2개" in m.value for m in at.markdown)
+        assert plan["max_per_day"] == 2 and (plan["min_move_rest_min"] is None or plan["min_move_rest_min"] >= pace.MOVE_REST)
+    at.button(key="detail_0").click()
+    run(at)
+    assert any("여유로운 일정" in m.value and "하루 최대 2개" in m.value for m in at.markdown)
 
 
 def test_early_finish_is_chosen_per_theme():
@@ -383,3 +389,33 @@ def test_admin_korean_password_and_placeholder_lock():
     admin(run(at), "틀린비밀번호")
     assert any("비밀번호가 맞지 않습니다" in e.value for e in at.error)
     assert not any("검토 대기" in m.value for m in at.markdown)
+
+
+# --------------------------------------------------------------------------- 뒤로가기와 플랜 펼치기
+def test_screens_have_their_own_address_so_back_works():
+    at = run(AppTest.from_file(APP, default_timeout=60))
+    assert "view" not in at.query_params
+    at.button(key="open_manual").click()
+    run(at)
+    assert "trip" in at.query_params["view"]
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬")
+    at.button(key="open_pick").click()
+    run(at)
+    assert "pick" in at.query_params["view"] and has_button(at, "back_chat")
+    del at.query_params["view"]   # 휴대폰의 뒤로가기는 주소를 되돌린다
+    run(at)
+    assert at.session_state["view"] == "chat" and len(at.session_state["cart"]) == 2 and at.session_state["result"]["ok"]
+
+
+def test_plan_opens_on_click_and_becomes_the_base():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), SEVEN)
+    details = lambda: len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value])  # noqa: E731
+    assert details() == 0
+    at.button(key="detail_1").click()
+    run(at)
+    assert details() == 1 and at.session_state["base_plan"] == 1 and any("플랜 B 기준으로" in c.value for c in at.caption)
+    at.button(key="detail_1").click()
+    run(at)
+    assert details() == 0
+    ask(at, "만찬 빼 줘")   # 다시 계산하면 지난 결과의 단추는 사라진다
+    assert sum("지난 결과" in html for _, html in bubbles(at)) == 1 and at.session_state["base_plan"] == 0

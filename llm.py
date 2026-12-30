@@ -14,7 +14,7 @@ import requests
 from ai.client import DEFAULT_MODEL
 
 API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-MODES = {"walk": "도보", "transit": "대중교통", "taxi": "택시"}
+MODES = {"auto": "추천", "walk": "도보", "transit": "대중교통", "taxi": "택시·자차"}
 STYLES = {"tight": "바쁜 일정", "relaxed": "여유로운 일정"}
 
 
@@ -155,7 +155,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
     m = re.search(r"(\d{1,2})\s?(?:명|인(?!\w))|(혼자|둘|두|셋|세|넷|네|다섯)(?:이서|\s?명|\s)", text)
     if m:
         raw["players"] = int(m.group(1)) if m.group(1) else _NUM[m.group(2)]
-    raw["mode"] = "taxi" if "택시" in text else "walk" if re.search(r"걸어|도보", text) else "transit" if re.search(r"대중교통|버스|지하철", text) else None
+    raw["mode"] = "taxi" if re.search(r"택시|자차|자가용|운전|렌트", text) else "walk" if re.search(r"걸어|도보", text) else "transit" if re.search(r"대중교통|버스|지하철", text) else "auto" if re.search(r"(?:이동|교통)\s?(?:수단)?[은는을를]?\s?(?:알아서|추천)", text) else None
     raw["meal"] = bool(re.search(r"(?:점심|저녁)(?!\s?\d)|식사|밥|카페|커피", text))
     raw["style"] = "relaxed" if re.search(r"여유|느긋|천천", text) else "tight" if re.search(r"바쁘|바쁜|빡세|빡센|빡빡|촘촘|꽉", text) else None
     return clean_intent(raw, {t["id"] for t in catalog}, n_days)
