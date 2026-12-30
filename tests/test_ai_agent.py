@@ -306,7 +306,7 @@ def test_card_is_dropped_and_modules_reload_when_code_changes():
     at = start(GEMINI_API_KEY=KEY)
     at.session_state["draft"] = {**pr.empty_draft(), "options": {"mode": "taxi"}}
     at.session_state["code_version"] = (0,)
-    llm._loaded_mtime, llm.STYLES = 0, "옛 코드"
+    llm._loaded_version, llm.STYLES = 0, "옛 코드"
     run(at)
     assert at.session_state["draft"] is None and isinstance(llm.STYLES, dict)
     assert any("업데이트" in t.value for t in at.toast)

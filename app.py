@@ -25,15 +25,33 @@ import streamlit as st
 LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo")
 
 
+def process_started() -> float:
+    """이 서버가 켜진 시각(초). 알 수 없으면 무한대(=바뀐 파일이 없다고 본다)."""
+    try:
+        with open("/proc/self/stat", encoding="utf-8") as f:
+            ticks = float(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat", encoding="utf-8") as f:
+            boot = next(float(line.split()[1]) for line in f if line.startswith("btime"))
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration, AttributeError):
+        return float("inf")
+
+
 def refresh_modules() -> tuple[int, ...]:
     """바뀐 모듈을 다시 읽고, 현재 코드의 버전(파일 수정 시각)을 돌려준다."""
     versions = [os.stat(__file__).st_mtime_ns]
+    started = process_started()
     for name in LOCAL_MODULES:
-        module = sys.modules.get(name) or importlib.import_module(name)
+        module = sys.modules.get(name)
+        if module is None:
+            module = importlib.import_module(name)
+            module._loaded_version = os.stat(module.__file__).st_mtime_ns
         changed = os.stat(module.__file__).st_mtime_ns
-        if getattr(module, "_loaded_mtime", changed) != changed:
+        loaded = getattr(module, "_loaded_version", None)
+        # 표시가 없는 모듈은 이 기능이 생기기 전에 읽힌 것일 수 있다. 서버가 켜진 뒤에 바뀐 파일이면 다시 읽는다
+        if loaded != changed and (loaded is not None or changed / 1e9 > started):
             module = importlib.reload(module)
-        module._loaded_mtime = changed
+        module._loaded_version = changed
         versions.append(changed)
     return tuple(versions)
 
