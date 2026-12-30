@@ -126,7 +126,7 @@ def _numbers(text: str) -> list[int]:
 
 def _level(cell: Any) -> float | None:
     """난이도/공포: 숫자, '없음', 또는 size25(=2.5칸) 클래스."""
-    step = cell.select_one(".res-item-step")
+    step = cell.select_one(".res-item-step, .theme-pop-content-step")
     if step:
         for cls in step.get("class", []):
             m = re.fullmatch(r"size(\d)(\d?)", cls)
@@ -243,6 +243,60 @@ def usable_slots(day: dict[str, Any], theme: dict[str, Any]) -> list[str]:
     return [s["time"] for s in theme["slots"] if day["kind"] == "reference" or s["available"]]
 
 
+INTRO_LENGTH = 160
+INTRO_PATHS = ("/room", "/theme")   # 서울이스케이프룸, 지구별방탈출의 테마 소개 페이지
+
+
+def parse_intros(html: str) -> dict[str, dict[str, Any]]:
+    """테마 소개 페이지 → {이름: {"intro", "genre", "difficulty", "fear_level"}}. 소개글은 앞부분만 쓴다."""
+    out: dict[str, dict[str, Any]] = {}
+    for box in BeautifulSoup(html, "html.parser").select(".theme-pop-content, section.theme-item .eveThemeInfo"):
+        title = box.select_one("h2 span.ff-bhs") or box.select_one("h2")
+        if not title:
+            continue
+        rows = {th.get_text(strip=True): td for th, td in ((r.select_one("th"), r.select_one("td")) for r in box.select("tr")) if th and td}
+        body = " ".join(re.sub(r"\s+", " ", p.get_text(" ", strip=True)) for p in box.select("p")).strip()
+        item: dict[str, Any] = {"intro": body[:INTRO_LENGTH].rstrip() + ("…" if len(body) > INTRO_LENGTH else "")}
+        if "장르" in rows:
+            item["genre"] = rows["장르"].get_text(" ", strip=True)[:40]
+        for label, field in (("난이도", "difficulty"), ("공포", "fear_level")):
+            if label in rows:
+                item[field] = _level(rows[label])
+        out.setdefault(_norm(title.get_text(" ", strip=True)), {k: v for k, v in item.items() if v not in (None, "")})
+    return out
+
+
+_intros: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+
+
+def add_intros(store: dict[str, Any], themes: list[dict[str, Any]], get: Callable[[str], tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+    """매장 홈페이지의 테마 소개를 덧붙인다. 비어 있는 장르·난이도·공포도 채운다. 하루에 한 번만 읽고, 못 읽으면 그냥 넘어간다."""
+    sync = store.get("sync") or {}
+    if sync.get("kind") != "eve":
+        return themes
+    base = sync["base"]
+    with _cache_lock:
+        hit = _intros.get(base)
+    if hit and hit[0] > time.monotonic():
+        found = hit[1]
+    else:
+        found = {}
+        for path in INTRO_PATHS:
+            try:
+                found = parse_intros((get or fetch_page)(base + path)[1])
+            except Exception:  # noqa: BLE001 - 소개글이 없어도 시간표는 보여야 한다
+                continue
+            if found:
+                break
+        with _cache_lock:
+            _intros[base] = (time.monotonic() + (86400 if found else 1800), found)
+    out = []
+    for t in themes:
+        extra = found.get(_norm(t["name"])) or {}
+        out.append({**t, **{k: v for k, v in extra.items() if t.get(k) in (None, "")}})
+    return out
+
+
 # 같은 매장·날짜를 여러 사람이 열어도 30분에 한 번만 조회한다. 실패는 2분 뒤 다시 시도한다.
 CACHE_OK_S, CACHE_FAIL_S = 1800, 120
 _cache: dict[tuple[str, str, str], tuple[float, Any]] = {}
@@ -274,6 +328,77 @@ def _norm(name: Any) -> str:
     return re.sub(r"[^0-9a-z가-힣]", "", str(name).lower())
 
 
+def blank_theme(store: dict[str, Any], name: str, open_rule: dict[str, Any] | None = None) -> dict[str, Any]:
+    """처음 보는 테마의 기본값. 같은 매장·같은 이름이면 언제나 같은 id 가 나온다."""
+    return {
+        "id": f"{store['id']}__{hashlib.md5(_norm(name).encode()).hexdigest()[:8]}",
+        "name": name,
+        "store_id": store["id"],
+        "store_name": store["name"],
+        "region": store.get("region"),
+        "booking_url": store.get("booking_url") or "",
+        "store": dict(store),
+        "price_per_person": None,
+        "price_unknown": True,
+        "tight": False,
+        "note": "",
+        "open_rule": open_rule or {"days_before": 14, "time": "00:00"},
+        "open_rule_unknown": open_rule is None,
+        "status": "approved",
+        "source": store.get("booking_url") or "",
+    }
+
+
+def to_record(themes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """예약 페이지에서 실제로 읽은 테마만, 날짜별 값은 빼고 목록에 남길 모양으로 바꾼다."""
+    read = [t for t in themes if t.get("time_slots") and any(v.get("kind") in ("live", "reference") for v in (t.get("slot_source") or {}).values())]
+    return [{k: v for k, v in t.items() if k not in ("time_slots_by_date", "slot_source", "intro")} for t in read]
+
+
+def is_live(store: dict[str, Any]) -> bool:
+    """예약 페이지에서 시간표를 자동으로 읽을 수 있는 매장인지."""
+    return (store.get("sync") or {}).get("kind") == "eve"
+
+
+def read_times(text: str) -> tuple[list[str], list[str]]:
+    """'10:30, 12시, 13시 30분' → (["10:30","12:00","13:30"], 읽지 못한 조각). 오전/오후가 없으면 24시간으로 본다."""
+    left, found = str(text or ""), set()
+    for m in re.finditer(r"(오전|오후|밤)?\s?(\d{1,2})\s?(?::\s?([0-5]\d)|시(?:\s?(반)|\s?([0-5]?\d)\s?분)?)", left):
+        hour = int(m.group(2)) + (12 if m.group(1) in ("오후", "밤") and int(m.group(2)) < 12 else 0)
+        if hour < 24:
+            found.add(f"{hour:02d}:{int(m.group(3) or (30 if m.group(4) else m.group(5) or 0)):02d}")
+            left = left.replace(m.group(), " " * len(m.group()), 1)
+    return sorted(found), [x for x in re.split(r"[\s,/·~]+", left) if x]
+
+
+def apply_manual(store: dict[str, Any], themes: list[dict[str, Any]], manual: dict[str, dict[str, Any]], days: list[str]) -> list[dict[str, Any]]:
+    """직접 입력한 시간표를 입힌다. 예약 페이지에서 읽은 날은 그대로 두고, 읽지 못한 날에만 쓴다.
+
+    ``manual``: {테마 id: {"name", "duration_min", "genre", "times": {"*" 또는 날짜: [시각]}}}
+    """
+    out = {t["id"]: dict(t) for t in themes}
+    for tid, m in manual.items():
+        theme = out.setdefault(tid, {**blank_theme(store, m["name"]), "id": tid})
+        by_date, source = dict(theme.get("time_slots_by_date") or {}), dict(theme.get("slot_source") or {})
+        read = any((source.get(d) or {}).get("kind") in ("live", "reference", "closed") for d in days)
+        if not read:
+            theme["duration_min"] = m["duration_min"]
+            theme["genre"] = m.get("genre") or theme.get("genre")
+        for d in days:
+            times = m["times"].get(d, m["times"].get("*"))
+            if times is None:
+                if theme.get("manual_only"):   # 직접 추가한 테마는 입력한 날짜에만 쓴다
+                    source[d], by_date[d] = {"kind": "none"}, []
+                else:
+                    source.setdefault(d, {"kind": "saved" if theme.get("time_slots") else "none"})
+                    by_date.setdefault(d, list(theme.get("time_slots") or []))
+            elif (source.get(d) or {}).get("kind") not in ("live", "reference", "closed"):
+                by_date[d], source[d] = list(times), {"kind": "manual"}
+        every = sorted({t for v in m["times"].values() for t in v})
+        theme.update(time_slots_by_date=by_date, slot_source=source, time_slots=theme.get("time_slots") or every)
+    return list(out.values())
+
+
 def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: dict[str, dict[str, Any] | None]) -> list[dict[str, Any]]:
     """저장된 테마(가격·빡센 여부)와 조회한 날짜별 시간표를 이름으로 합친다.
 
@@ -285,6 +410,7 @@ def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: di
     by_name = {_norm(t["name"]): t for t in saved}
     known_rule = next((t["open_rule"] for t in saved if t.get("open_rule") and not t.get("open_rule_unknown")), None)
     merged: dict[str, dict[str, Any]] = {}
+    every: dict[str, set[str]] = {}   # 마감된 시각까지 모두
     for d, day in live.items():
         for item in day["themes"]:
             key = _norm(item["name"])
@@ -293,29 +419,18 @@ def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: di
                 base = by_name.get(key)
                 if base is None and not item["duration_min"]:
                     continue
-                theme = dict(base) if base else {
-                    "id": f"{store['id']}__{hashlib.md5(key.encode()).hexdigest()[:8]}",
-                    "name": item["name"],
-                    "price_per_person": None,
-                    "price_unknown": True,
-                    "tight": False,
-                    "note": "",
-                    "open_rule": known_rule or {"days_before": 14, "time": "00:00"},
-                    "open_rule_unknown": known_rule is None,
-                    "status": "approved",
-                    "source": store.get("booking_url") or "",
-                }
+                theme = dict(base) if base else blank_theme(store, item["name"], known_rule)
                 for field in ("duration_min", "min_players", "max_players", "genre", "difficulty", "fear_level"):
                     if item.get(field) is not None:
                         theme[field] = item[field]
                 theme.update(store_id=store["id"], store_name=store["name"], region=store.get("region"), booking_url=store.get("booking_url") or "", store=dict(store))
-                theme["time_slots_by_date"], theme["slot_source"] = {}, {}
+                theme["time_slots_by_date"], theme["slot_source"], every[key] = {}, {}, set()
                 merged[key] = theme
             theme["time_slots_by_date"][d] = usable_slots(day, item)
+            every[key].update(x["time"] for x in item["slots"])
             theme["slot_source"][d] = {"kind": day["kind"], "source_date": day["source_date"]}
-    for theme in merged.values():
-        every = sorted({s for v in theme["time_slots_by_date"].values() for s in v})
-        theme["time_slots"] = theme.get("time_slots") or every
+    for key, theme in merged.items():
+        theme["time_slots"] = theme.get("time_slots") or sorted(every[key])
         for d in results:
             if d not in theme["time_slots_by_date"]:
                 # 그날 페이지는 읽었는데 테마가 없으면 운영하지 않는 날, 조회 실패면 저장된 시간표

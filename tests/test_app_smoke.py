@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import pace  # noqa: E402
+import storage  # noqa: E402
 import timetable  # noqa: E402
 
 APP = str(ROOT / "app.py")
@@ -45,6 +47,11 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (d / "submissions.json").write_text("[]", encoding="utf-8")
     monkeypatch.setenv("ESCAPE_SCHEDULER_DATA_DIR", str(d))
     monkeypatch.setattr(timetable, "fetch_eve", fake_eve)
+
+    def offline(url):
+        raise timetable.TimetableError("테스트에서는 접속하지 않는다")
+
+    monkeypatch.setattr(timetable, "fetch_page", offline)
     timetable._cache.clear()
     streamlit.cache_resource.clear()
     yield d
@@ -58,10 +65,13 @@ def run(at: AppTest) -> AppTest:
     return at
 
 
-def start(kind: str = "1박 2일", style: str = "tight", **secrets: str) -> AppTest:
+def start(kind: str = "1박 2일", style: str = "tight", view: str = "chat", **secrets: str) -> AppTest:
+    """'직접 고르기'로 날짜까지 정한 화면. view="pick" 이면 테마 고르기 화면에 머문다."""
     at = AppTest.from_file(APP, default_timeout=60)
     for k, v in secrets.items():
         at.secrets[k] = v
+    run(at)
+    at.button(key="open_manual").click()
     run(at)
     at.radio(key="trip_kind").set_value(kind)
     run(at)
@@ -69,12 +79,16 @@ def start(kind: str = "1박 2일", style: str = "tight", **secrets: str) -> AppT
     at.radio(key="trip_style").set_value(style)
     run(at)
     at.button(key="trip_next").click()
-    return run(at)
+    run(at)
+    if view == "chat":
+        at.button(key="back_chat").click()
+        run(at)
+    return at
 
 
 def ask(at: AppTest, text: str, confirm: bool = True) -> AppTest:
-    at.text_area(key="ask_text").set_value(text)
-    next(b for b in at.button if "조건으로 바꾸기" in b.label).click()
+    at.text_area(key="chat_text").set_value(text)
+    next(b for b in at.button if b.label in ("✨ 이대로 일정 짜기", "💬 보내기")).click()
     run(at)
     if confirm:
         at.button(key="ai_confirm").click()
@@ -82,51 +96,181 @@ def ask(at: AppTest, text: str, confirm: bool = True) -> AppTest:
     return at
 
 
-SEVEN = "대구에서 루나빌리지, 접견, 만찬, 오모테나시, 춘단화, 잉카, 펭귄키우기 하고 싶어"
+def has_button(at: AppTest, key: str) -> bool:
+    return any(b.key == key for b in at.button)
 
 
-def test_schedule_comes_first_and_example_is_gone():
+def bubbles(at: AppTest) -> list[tuple[str, str]]:
+    """말풍선 [("bot" 또는 "me", HTML)]"""
+    return [("me" if "es-msg me" in m.value else "bot", m.value) for m in at.markdown if m.value.startswith('<div class="es-msg')]
+
+
+DG = "(서울이스케이프룸 대구 동성로점)"
+
+
+def card(at: AppTest) -> dict[str, list[str]]:
+    """조건 카드의 단추 글: {"changed": [...], "kept": [...], "themes": [...]}"""
+    out: dict[str, list[str]] = {}
+
+    def walk(node):
+        proto = getattr(node, "proto", None)
+        pop = getattr(proto, "popover", None)
+        if pop is not None and pop.label:
+            for group in ("changed", "kept", "themes"):
+                if f"pop_{group}_" in proto.id:
+                    out.setdefault(group, []).append(pop.label.replace("\\", ""))
+        for child in getattr(node, "children", {}).values():
+            walk(child)
+
+    walk(at.main)
+    return out
+
+
+SEVEN = "1월 21일부터 1박 2일. 대구에서 루나빌리지, 접견, 만찬, 오모테나시, 춘단화, 잉카, 펭귄키우기 하고 싶어"
+
+
+# --------------------------------------------------------------------------- 대화 화면
+def test_first_screen_is_only_a_conversation():
     at = run(AppTest.from_file(APP, default_timeout=60))
-    assert any("언제 가세요" in s.value for s in at.subheader)
-    assert not any("매장에서 고르기" in s.value for s in at.subheader)
-    assert not any("예시" in b.label for b in at.button)
+    assert len(bubbles(at)) == 1 and bubbles(at)[0][0] == "bot" and "말씀해 주세요" in bubbles(at)[0][1]
+    assert any(b.label == "✨ 이대로 일정 짜기" for b in at.button)
+    assert not at.tabs and not at.radio and not any("매장" in b.label or "예시" in b.label for b in at.button)
+    assert not any("검토 대기" in m.value for m in at.markdown)   # 데이터 현황은 운영진만 본다
 
 
-def test_natural_request_to_plans():
-    at = ask(start(), SEVEN + ". 잉카는 둘째 날에, 2명", confirm=False)
-    assert any("이렇게 이해했어요" in m.value for m in at.markdown)
-    assert at.session_state["cart"] == {} and at.session_state["result"] is None   # 확인 전에는 그대로
+def test_first_request_card_then_plan():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), SEVEN + ". 잉카는 둘째 날에, 2명", confirm=False)
+    assert any("처음 입력받은 조건" in m.value for m in at.markdown)
+    c = card(at)
+    assert "📅 1/21(목)~1/22(금) 1박 2일" in c["changed"] and "➕ 잉카 (지구별방탈출 대구점) · 1/22(금)" in c["changed"]
+    assert "🧭 이동수단 추천" in c["kept"] and "🏃 바쁜 일정 · 이동시간만 두고 이어서" in c["kept"]
+    assert [who for who, _ in bubbles(at)] == ["bot", "me", "bot"]   # 도우미는 왼쪽, 나는 오른쪽
+    assert at.session_state["trip"] is None and at.session_state["cart"] == {} and at.session_state["result"] is None   # 확인 전에는 그대로
     at.button(key="ai_confirm").click()
     run(at)
     assert len(at.session_state["cart"]) == 7 and at.session_state["cart"]["earth_inca"]["day"] == 2
-    at.button(key="run_btn").click()
+    texts = [html for _, html in bubbles(at)]
+    assert any("추천 플랜 3개를 찾았어요" in x for x in texts) and all(any(f"🏆 플랜 {n}<br>" in x for x in texts) for n in "ABC")
+    assert not any("모두 지킨 일정입니다" in m.value for m in at.markdown)   # 단추를 누르기 전에는 자세한 일정이 없다
+    at.button(key="detail_0").click()
     run(at)
-    assert [e.value for e in at.error] == []
-    assert any(s.value == "🏆 추천 플랜 3개" for s in at.subheader)
-    assert len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value]) == 3
-    assert len([m for m in at.markdown if "<b>462,000원</b>" in m.value]) == 3
+    assert len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value]) == 1
+    assert len([m for m in at.markdown if "<b>462,000원</b>" in m.value]) == 1
     opens = [m.value for m in at.markdown if 'class="es-open"' in m.value and "1/21(목) " in m.value and "예약 오픈" not in m.value]
     assert opens and any("1/7(목) 00:00" in v for v in opens)
-    assert any("같은 요일 시간표" in i.value for i in at.info)
+    # 계산한 뒤에는 매장 고르기 없이 담은 테마와 조건만 보인다
+    assert has_button(at, "open_pick") and not any(b.key and b.key.startswith("store_") for b in at.button)
+    assert len(card(at)["themes"]) == 7
 
 
-def test_region_store_theme_click_flow():
-    at = start("당일치기")
+def test_kept_condition_can_be_changed_by_clicking():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬", confirm=False)
+    assert "👥 2명" in card(at)["kept"]
+    at.number_input(key="ed_players").set_value(4)
+    run(at)
+    assert "👥 4명" in card(at)["changed"] and "👥 4명" not in card(at)["kept"]
+    at.radio(key="ed_mode").set_value("taxi")
+    run(at)
+    at.selectbox(key="ed_length").set_value(2)
+    run(at)
+    assert at.radio(key="ed_day_seoul_manchan").value == ""   # 아무 날
+    at.radio(key="ed_day_seoul_manchan").set_value("2027-01-22")
+    run(at)
+    at.radio(key="ed_day_seoul_gyeongyeon").set_value("2027-01-21")
+    run(at)
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["opt_players"] == 4 and at.session_state["opt_mode"] == "taxi" and len(at.session_state["trip"]["days"]) == 2
+    assert [b["name"] for b in at.session_state["result"]["plans"][0]["days"][1]["themes"]] == ["만찬"]
+    # 이미 짠 일정에서 눌러 바꾸면 '바뀌는 조건'으로 올라가고, 원래 값으로 돌리면 사라진다
+    at.radio(key="ed_style").set_value("relaxed")
+    run(at)
+    assert any("바뀌는 조건" in m.value for m in at.markdown) and card(at)["changed"] == ["🌿 여유로운 일정 · 옮길 때 넉넉히, 날짜별로 고르게"]
+    at.radio(key="ed_style").set_value("tight")
+    run(at)
+    assert at.session_state["draft"] is None and at.session_state["result"]["ok"]
+
+
+def test_time_can_be_changed_by_clicking():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬", confirm=False)
+    day = "2027-01-21"
+    at.checkbox(key=f"ed_free_{day}").uncheck()
+    run(at)
+    at.time_input(key=f"ed_start_{day}").set_value(time(18, 0))
+    run(at)
+    at.time_input(key=f"ed_end_{day}").set_value(time(18, 30))
+    run(at)
+    assert any("1시간 이상" in w.value for w in at.warning)
+    at.time_input(key=f"ed_end_{day}").set_value(time(0, 30))
+    run(at)
+    assert "⏰ 18:00부터 다음 날 00:30까지" in card(at)["changed"]
+    at.button(key="ai_confirm").click()
+    run(at)
+    days = at.session_state["result"]["plans"][0]["days"]
+    assert days[0]["earliest"] == "18:00" and days[0]["latest_min"] == 24 * 60 + 30
+    at.checkbox(key=f"ed_free_{day}").check()   # 다시 하루 종일로
+    run(at)
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["trip"]["days"][0] == {"date": day, "start": None, "end": None}
+
+
+def test_theme_can_be_removed_and_restored_by_clicking():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬")
+    at.button(key="ed_toggle_seoul_manchan").click()
+    run(at)
+    assert card(at)["changed"] == [f"➖ 만찬 {DG} 빼기"] and "seoul_manchan" in at.session_state["cart"]
+    at.button(key="ed_toggle_seoul_manchan").click()
+    run(at)
+    assert at.session_state["draft"] is None
+    at.button(key="ed_toggle_seoul_manchan").click()
+    run(at)
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert list(at.session_state["cart"]) == ["seoul_gyeongyeon"]
+
+
+def test_follow_up_before_confirm_keeps_earlier_words_and_clicks():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬", confirm=False)
+    at.number_input(key="ed_players").set_value(4)
+    run(at)
+    ask(at, "만찬은 빼고 택시로. 오후 2시부터", confirm=False)
+    c = card(at)["changed"]
+    assert {f"➕ 접견 {DG}", "👥 4명", "🚕 택시·자차", "⏰ 14:00부터"} <= set(c) and not any("만찬" in x for x in c)
+
+
+def test_reset_starts_over():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견, 4명")
+    at.button(key="reset").click()
+    run(at)
+    assert at.session_state["trip"] is None and at.session_state["cart"] == {} and at.session_state["opt_players"] == 2 and len(bubbles(at)) == 1
+
+
+# --------------------------------------------------------------------------- 직접 고르기
+def test_region_area_store_theme_click_flow():
+    at = start("당일치기", view="pick")
     at.session_state["region"] = "대구"
     run(at)
+    assert has_button(at, "store_plus_escape")
+    at.session_state["area"] = "동성로"
+    run(at)
+    assert has_button(at, "store_earth_escape_daegu") and not has_button(at, "store_plus_escape")
     at.button(key="store_earth_escape_daegu").click()
     run(at)
     assert any("1/7(목) 기준" in m.value for m in at.markdown)
     at.button(key="add_earth_inca").click()
     run(at)
     assert list(at.session_state["cart"]) == ["earth_inca"]
-    at.button(key="del_earth_inca").click()
+    at.button(key="pick_done").click()
     run(at)
-    assert at.session_state["cart"] == {}
+    assert at.session_state["result"]["ok"] and at.session_state["view"] == "chat"
+    assert any("같은 요일 시간표" in html for _, html in bubbles(at))
 
 
-def test_day_window_limits_and_overnight_end():
+def test_day_window_on_manual_screen():
     at = run(AppTest.from_file(APP, default_timeout=60))
+    at.button(key="open_manual").click()
+    run(at)
     at.date_input(key="trip_start").set_value(date(2027, 1, 21))
     at.checkbox(key="free_0").uncheck()
     run(at)
@@ -134,26 +278,62 @@ def test_day_window_limits_and_overnight_end():
     at.time_input(key="end_0").set_value(time(0, 30))
     at.button(key="trip_next").click()
     run(at)
-    ask(at, "대구 접견 만찬")
-    at.button(key="run_btn").click()
-    run(at)
-    days = at.session_state["result"]["plans"][0]["days"]
-    assert days[0]["earliest"] == "18:00" and days[0]["latest_min"] == 24 * 60 + 30
-    assert all(b["start_min"] >= 18 * 60 for b in days[0]["themes"])
+    assert at.session_state["trip"]["days"] == [{"date": "2027-01-21", "start": "18:00", "end": "00:30"}]
 
 
 def test_relaxed_style_spreads_themes():
     at = ask(start(style="relaxed"), "대구 접견, 만찬, 잉카, 펭귄키우기")
-    at.button(key="run_btn").click()
-    run(at)
     for plan in at.session_state["result"]["plans"]:
         assert [d["theme_count"] for d in plan["days"]] == [2, 2] and plan["_violations"] == []
+        assert plan["max_per_day"] == 2 and (plan["min_move_rest_min"] is None or plan["min_move_rest_min"] >= pace.MOVE_REST)
+    at.button(key="detail_0").click()
+    run(at)
+    assert any("여유로운 일정" in m.value and "하루 최대 2개" in m.value for m in at.markdown)
+
+
+def test_early_finish_is_chosen_per_theme():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬", confirm=False)
+    at.radio(key="ed_pace_seoul_manchan").set_value(10)
+    run(at)
+    assert f"➕ 만찬 {DG} · ⚡ 패기 10분" in card(at)["changed"] and f"➕ 접견 {DG}" in card(at)["changed"]
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["cart"]["seoul_manchan"]["pace"] == 10 and not at.session_state["cart"]["seoul_gyeongyeon"].get("pace")
+    plan = at.session_state["result"]["plans"][0]
+    assert plan["_violations"] == [] and all(b["end_min"] - b["start_min"] == 60 for b in plan["days"][0]["themes"])   # 화면에는 원래 시간
+    ask(at, "만찬 패기 0분")   # AI 없이도 말로 되돌릴 수 있다
+    assert at.session_state["cart"]["seoul_manchan"]["pace"] == 0
+
+
+def test_mentioned_area_loads_its_stores(monkeypatch: pytest.MonkeyPatch):
+    """홍대라고 말하면 홍대 매장만 읽고, 거기서 읽은 테마를 바로 담을 수 있다."""
+    asked = []
+
+    def fake(sync, target, today, get=None):
+        asked.append(sync["base"])
+        day = fake_eve(sync, target, today)
+        day["themes"][0]["name"] = "홍대유령"
+        return day
+
+    monkeypatch.setattr(timetable, "fetch_eve", fake)
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 홍대에서 홍대유령 하고 싶어", confirm=False)
+    areas = {next(s["area"] for s in SEED["stores"] if s["id"] == t["store_id"]) for t in at.session_state["known_themes"].values()}
+    assert areas == {"홍대"} and asked and any("홍대유령" in x for x in card(at)["changed"])
+
+
+# --------------------------------------------------------------------------- 매장 등록과 운영진
+def admin(at: AppTest, password: str = "testpw") -> AppTest:
+    at.button(key="open_admin").click()
+    run(at)
+    next(t for t in at.text_input if t.label == "운영진 비밀번호").input(password)
+    at.button(key="admin_login").click()
+    return run(at)
 
 
 def test_store_url_registration_and_approval(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
     found = {"kind": "eve", "name": "새방탈출", "base": "https://new.example", "url": "https://new.example/reservation", "branch": None, "branches": [{"id": "3", "name": "대구점"}]}
     monkeypatch.setattr(timetable, "inspect_url", lambda url: dict(found))
-    at = start("당일치기", ADMIN_PASSWORD="testpw")
+    at = start("당일치기", view="pick", ADMIN_PASSWORD="testpw")
     at.text_input(key="store_query").set_value("https://new.example")
     next(b for b in at.button if "찾아서 추가" in b.label).click()
     run(at)
@@ -165,9 +345,8 @@ def test_store_url_registration_and_approval(data_dir: Path, monkeypatch: pytest
     sub = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]
     assert sub["payload"]["type"] == "store" and len(sub["payload"]["themes"]) == 1
 
-    next(t for t in at.text_input if t.label == "운영진 비밀번호").input("testpw")
-    at.button(key="admin_login").click()
-    run(at)
+    at.button(key="back_chat").click()
+    admin(run(at))
     at.button(key=f"approve_{sub['id']}").click()
     run(at)
     stores = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))["stores"]
@@ -175,7 +354,7 @@ def test_store_url_registration_and_approval(data_dir: Path, monkeypatch: pytest
 
 
 def test_name_only_without_ai_goes_to_admin(data_dir: Path):
-    at = start("당일치기")
+    at = start("당일치기", view="pick")
     at.text_input(key="store_query").set_value("없는 방탈출")
     next(b for b in at.button if "찾아서 추가" in b.label).click()
     run(at)
@@ -183,15 +362,225 @@ def test_name_only_without_ai_goes_to_admin(data_dir: Path):
     assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["payload"]["name"] == "없는 방탈출"
 
 
+def test_admin_sets_areas_and_visitors_see_them(data_dir: Path):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"] = "testpw"
+    admin(run(at))
+    assert any("검토 대기" in m.value for m in at.markdown)
+    at.selectbox(key="area_region").set_value("서울")
+    run(at)
+    next(b for b in at.button if "세부 지역 저장" in b.label).click()
+    run(at)
+    saved = json.loads((data_dir / "areas.json").read_text(encoding="utf-8"))
+    assert saved["seoul_escape_hongdae"] == "홍대" and "plus_escape" not in saved
+    # 목록에 없는 이름을 새로 적는 것은 테스트 도구가 지원하지 않아 저장소로 넣는다
+    storage.LocalStorage(data_dir).save_areas({"seoul_escape_hongdae": "건대"})
+    streamlit.cache_resource.clear()
+    at = start(view="pick")
+    at.session_state["region"], at.session_state["area"] = "서울", "건대"
+    run(at)
+    assert [b.key for b in at.button if b.key and b.key.startswith("store_")] == ["store_seoul_escape_hongdae"]
+
+
 def test_admin_korean_password_and_placeholder_lock():
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "change-me"
     run(at)
+    at.button(key="open_admin").click()
+    run(at)
     assert not any(t.label == "운영진 비밀번호" for t in at.text_input)
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
-    run(at)
-    next(t for t in at.text_input if t.label == "운영진 비밀번호").input("틀린비밀번호")
-    at.button(key="admin_login").click()
-    run(at)
+    admin(run(at), "틀린비밀번호")
     assert any("비밀번호가 맞지 않습니다" in e.value for e in at.error)
+    assert not any("검토 대기" in m.value for m in at.markdown)
+
+
+# --------------------------------------------------------------------------- 뒤로가기와 플랜 펼치기
+def test_screens_have_their_own_address_so_back_works():
+    at = run(AppTest.from_file(APP, default_timeout=60))
+    assert "view" not in at.query_params
+    at.button(key="open_manual").click()
+    run(at)
+    assert "trip" in at.query_params["view"]
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬")
+    at.button(key="open_pick").click()
+    run(at)
+    assert "pick" in at.query_params["view"] and has_button(at, "back_chat")
+    del at.query_params["view"]   # 휴대폰의 뒤로가기는 주소를 되돌린다
+    run(at)
+    assert at.session_state["view"] == "chat" and len(at.session_state["cart"]) == 2 and at.session_state["result"]["ok"]
+
+
+def test_plan_opens_on_click_and_becomes_the_base():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), SEVEN)
+    details = lambda: len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value])  # noqa: E731
+    assert details() == 0
+    at.button(key="detail_1").click()
+    run(at)
+    assert details() == 1 and at.session_state["base_plan"] == 1 and any("플랜 B 기준으로" in c.value for c in at.caption)
+    at.button(key="detail_1").click()
+    run(at)
+    assert details() == 0
+    ask(at, "만찬 빼 줘")   # 다시 계산하면 지난 결과의 단추는 사라진다
+    assert sum("지난 결과" in html for _, html in bubbles(at)) == 1 and at.session_state["base_plan"] == 0
+
+
+# --------------------------------------------------------------------------- 검색, 비울 시간, 직접 입력
+def test_search_finds_themes_and_stores():
+    at = start("당일치기", view="pick")
+    at.text_input(key="pick_query").set_value("동성로 접견")
+    run(at)
+    at.button(key="find_add_seoul_gyeongyeon").click()
+    run(at)
+    assert list(at.session_state["cart"]) == ["seoul_gyeongyeon"]
+    at.text_input(key="pick_query").set_value("홍대")
+    run(at)
+    assert has_button(at, "store_seoul_escape_hongdae") and not has_button(at, "store_plus_escape")
+    at.text_input(key="pick_query").set_value("<b>없는곳")
+    run(at)
+    assert any("찾지 못했습니다" in i.value for i in at.info)
+    at.button(key="search_more").click()   # 누를 때만 나머지 매장을 읽는다
+    run(at)
+    assert at.session_state["known_themes"] and not has_button(at, "search_more")
+
+
+def test_busy_time_on_card_and_in_plan():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬 잉카", confirm=False)
+    day = "2027-01-21"
+    at.time_input(key=f"busy_from_{day}").set_value(time(14, 0))
+    at.time_input(key=f"busy_to_{day}").set_value(time(15, 30))
+    at.button(key=f"busy_add_{day}").click()
+    run(at)
+    assert "⏰ 하루 종일 · 🚫 14:00~15:30 비움" in card(at)["changed"]
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["trip"]["days"][0]["busy"] == [[840, 930]] and at.session_state["result"]["ok"]
+    for plan in at.session_state["result"]["plans"]:
+        assert plan["_violations"] == [] and all(b["end_min"] <= 840 or b["start_min"] >= 930 for b in plan["days"][0]["themes"])
+    at.button(key="detail_0").click()
+    run(at)
+    assert any("비워 둔 시간" in m.value for m in at.markdown) and any("이동시간 출처" in c.value for c in at.caption) == bool(at.session_state["result"]["plans"][0]["moves"])
+    at.button(key=f"busy_del_{day}_0").click()
+    run(at)
+    assert card(at)["changed"] == ["⏰ 하루 종일"]
+
+
+def test_unreadable_store_takes_typed_timetable(data_dir: Path):
+    at = start("당일치기", view="pick", ADMIN_PASSWORD="testpw")
+    at.text_input(key="store_query").set_value("수기방탈출 대구점")
+    next(b for b in at.button if "찾아서 추가" in b.label).click()
+    run(at)
+    at.button(key="manual_store_add").click()
+    run(at)
+    sid = at.session_state["open_store"]
+    assert any("직접 입력" in b.label for b in at.button if b.key == f"store_{sid}") and any("실시간 시간표를 읽어 올 수 없습니다" in i.value for i in at.info)
+    field = lambda kind, name: next(x for x in getattr(at, kind) if x.key.startswith(name))  # noqa: E731
+    save = lambda: (next(b for b in at.button if "시간표 저장" in b.label).click(), run(at))  # noqa: E731
+    field("text_input", "m_name_").set_value("유령의 집")
+    field("text_input", "m_times_").set_value("10:30, 오후 1시")
+    save()
+    assert any("몇 분짜리" in w.value for w in at.warning) and not at.session_state["manual"]
+    field("number_input", "m_min_").set_value(60)
+    field("checkbox", "manual_share_").check()
+    save()
+    tid = next(iter(at.session_state["manual"][sid]))
+    assert any("✍️ 직접 입력" in m.value and "10:30, 13:00" in m.value for m in at.markdown)
+    at.button(key=f"add_{tid}").click()
+    run(at)
+    at.button(key="pick_done").click()
+    run(at)
+    assert at.session_state["result"]["ok"] and at.session_state["result"]["plans"][0]["days"][0]["themes"][0]["start_label"] == "10:30"
+    subs = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))
+    sub = next(x for x in subs if x["payload"].get("themes"))
+    admin(at)
+    at.button(key=f"approve_{sub['id']}").click()
+    run(at)
+    saved = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))
+    assert any(t["id"] == tid and t["time_slots"] == ["10:30", "13:00"] for t in saved["themes"]) and any(x["id"] == sid for x in saved["stores"])
+
+
+def test_photo_rows_fill_the_form_for_review():
+    at = start("당일치기", view="pick")
+    at.session_state["manual_rows"] = {"plus_escape": [{"name": "루나빌리지", "duration_min": None, "genre": None, "times": ["11:00"], "closed": []}]}
+    at.session_state["region"], at.session_state["open_store"] = "대구", "plus_escape"
+    run(at)
+    assert next(x for x in at.text_input if x.key.startswith("m_times_")).value == "11:00" and not at.session_state["manual"]   # 저장 전에는 쓰지 않는다
+    next(b for b in at.button if "시간표 저장" in b.label).click()
+    run(at)
+    assert at.session_state["manual"]["plus_escape"]["luna_village"]["times"] == {"*": ["11:00"]}
+
+
+# --------------------------------------------------------------------------- 운영진 목록
+def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    def fake(sync, target, today, get=None):
+        day = fake_eve(sync, target, today)
+        day.update(kind="live", source_date=target.isoformat(), themes=[{**day["themes"][0], "name": "홍대유령", "slots": [{"time": "12:00", "available": False}, {"time": "14:00", "available": True}]}])
+        return day
+
+    monkeypatch.setattr(timetable, "fetch_eve", fake)
+    sid = "seoul_escape_hongdae"
+    at = start("당일치기", view="pick", ADMIN_PASSWORD="testpw")
+    at.session_state["region"], at.session_state["open_store"] = "서울", sid
+    run(at)
+    stored = lambda: next(t for t in json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))["themes"] if t["name"] == "홍대유령")  # noqa: E731
+    first = stored()
+    assert first["price_unknown"] and first["open_rule_unknown"] and first["time_slots"] == ["12:00", "14:00"]   # 마감된 시각도 시간표에는 남긴다
+    at.button(key=f"add_{first['id']}").click()
+    run(at)
+    at.button(key="pick_done").click()
+    run(at)
+    assert any("비용 미확인" in html for _, html in bubbles(at)) and not any("0원" in html for _, html in bubbles(at))
+
+    admin(at)
+    at.selectbox(key="catalog_store").set_value(sid)
+    run(at)
+    k = f"{sid}_{first['id']}"
+    at.number_input(key=f"ct_price_{k}").set_value(26000)
+    at.text_input(key=f"ct_table_{k}").set_value("3인 69,000")
+    at.number_input(key=f"ct_days_{sid}").set_value(7)
+    at.time_input(key=f"ct_clock_{sid}").set_value(time(0, 0))
+    save = lambda: (next(b for b in at.button if "테마 정보 저장" in b.label).click(), run(at))  # noqa: E731
+    save()
+    t = stored()
+    assert (t["price_per_person"], t["price_table"], t["price_unknown"]) == (26000, {"3": 69000}, False)
+    assert t["open_rule"] == {"days_before": 7, "time": "00:00"} and not t["open_rule_unknown"] and t["checked_at"]
+
+    at.button(key="back_main").click()   # 다시 읽어도 운영진이 넣은 값이 남고 비용이 나온다
+    run(at)
+    at.button(key="run_btn").click()
+    run(at)
+    plan = at.session_state["result"]["plans"][0]
+    assert plan["total_cost"] == 52000 and not plan["open_timeline"][0].get("rule_unknown")
+
+    at.button(key="open_admin").click()
+    run(at)
+    at.selectbox(key="catalog_store").set_value(sid)
+    run(at)
+    at.checkbox(key=f"ct_hidden_{k}").check()
+    save()
+    assert stored()["hidden"]
+    at = start("당일치기", view="pick")
+    at.text_input(key="pick_query").set_value("홍대유령")
+    run(at)
+    assert not has_button(at, f"find_add_{first['id']}")
+
+
+def test_admin_edits_store_info(data_dir: Path):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"] = "testpw"
+    admin(run(at))
+    at.selectbox(key="catalog_store").set_value("seoul_escape_daegu")
+    run(at)
+    at.text_input(key="cs_address_seoul_escape_daegu").set_value("대구 중구 새주소 1")
+    next(b for b in at.button if "매장 정보 저장" in b.label).click()
+    run(at)
+    store = next(s for s in storage.LocalStorage(data_dir).dataset()["stores"] if s["id"] == "seoul_escape_daegu")
+    assert store["address"] == "대구 중구 새주소 1" and store["lat"] is None and store["name"] == "서울이스케이프룸 대구 동성로점"
+
+
+def test_cost_is_unknown_only_when_every_price_is():
+    from ai import agent
+
+    make = lambda *p: {"total_cost": sum(p), "cost_breakdown": [{"total": x} for x in p]}  # noqa: E731
+    assert [agent.cost_text(make(*p)) for p in ((0, 0), (50000, 0), (50000, 26000))] == ["미확인", "50,000원 + α", "76,000원"]

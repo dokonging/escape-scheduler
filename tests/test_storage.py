@@ -196,3 +196,78 @@ def test_theme_row_roundtrip():
         assert back.get("price_table") == theme.get("price_table")
         assert back.get("prepay_price_per_person") == theme.get("prepay_price_per_person")
         assert back["booking_url"] == theme["booking_url"]
+
+
+def test_areas_are_saved_and_applied(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    sid = "seoul_escape_hongdae"
+    assert {s["id"]: s for s in st.dataset()["stores"]}[sid]["area"] == "홍대"
+    st.save_areas({sid: "  건대   입구 "})
+    again = storage.LocalStorage(data_dir)
+    assert {s["id"]: s for s in again.dataset()["stores"]}[sid]["area"] == "건대 입구"
+    again.save_areas({sid: None})
+    assert {s["id"]: s for s in again.dataset()["stores"]}[sid]["area"] is None
+
+
+def test_supabase_areas_use_one_approved_row(data_dir: Path):
+    row = {"id": storage.SETTINGS_ID, "payload": {"areas": {"seoul_escape_hongdae": "건대"}}}
+    st = _supabase(data_dir, _FakeClient([]))
+    st._client = type("C", (), {"table": lambda self, name: _FakeQuery([row] if name == "submissions" else [], None)})()
+    assert {s["id"]: s for s in st.dataset()["stores"]}["seoul_escape_hongdae"]["area"] == "건대"
+
+
+# ---------------------------------------------------------------- 운영진 설정과 테마 목록(Supabase)
+class _Table:
+    """submissions 의 설정 한 줄과 themes 쓰기를 흉내 낸다."""
+
+    def __init__(self, db, name):
+        self.db, self.name = db, name
+
+    def __getattr__(self, _name):
+        return lambda *a, **k: self
+
+    def upsert(self, row, **options):
+        self.db["writes"].append((self.name, row, options))
+        if self.name == "submissions":
+            self.db["settings"] = row["payload"]
+        return self
+
+    def execute(self):
+        if self.db.get("down") and self.name == "submissions":
+            raise RuntimeError("끊김")
+        rows = [{"payload": self.db["settings"]}] if self.name == "submissions" and self.db.get("settings") else []
+        return type("Res", (), {"data": rows})()
+
+
+def _admin_supabase(db, service=True):
+    pytest.importorskip("supabase")
+    client = type("Client", (), {"table": lambda _s, name: _Table(db, name)})()
+    st = storage.SupabaseStorage("https://x.supabase.co", "k", client=client, cache_ttl_s=0)
+    st._service = client if service else None
+    return st
+
+
+def test_supabase_settings_keep_each_other():
+    db = {"writes": [], "settings": None}
+    st = _admin_supabase(db)
+    st.save_areas({"seoul_escape_hongdae": "홍대"})
+    st.save_store_info("plus_escape", {"name": "플러스", "address": " 새  주소 ", "booking_url": ""})
+    st.save_areas({"plus_escape": "동구"})
+    assert db["settings"]["areas"] == {"seoul_escape_hongdae": "홍대", "plus_escape": "동구"} and db["settings"]["stores"]["plus_escape"]["address"] == "새 주소"
+    store = next(s for s in st.dataset()["stores"] if s["id"] == "plus_escape")
+    assert store["name"] == "플러스" and store["booking_url"].startswith("https://")   # 비워 둔 칸은 원래 값을 쓴다
+    db["down"], before = True, len(db["writes"])
+    with pytest.raises(storage.StorageError):   # 지금 값을 못 읽었으면 덮어쓰지 않는다
+        st.save_areas({"x": "y"})
+    assert len(db["writes"]) == before
+
+
+def test_supabase_records_only_new_themes_with_service_key():
+    db = {"writes": [], "settings": None}
+    theme = {"id": "s__1", "store_id": "s", "store_name": "매장", "name": "새 테마", "duration_min": 60, "time_slots": ["10:00"], "difficulty": 3.5, "price_unknown": True}
+    assert _admin_supabase(db, service=False).record_themes([theme]) == 0 and not db["writes"]
+    assert _admin_supabase(db).record_themes([theme, {**theme, "id": "seoul_gyeongyeon"}]) == 1
+    name, rows, options = db["writes"][0]
+    assert name == "themes" and [r["id"] for r in rows] == ["s__1"] and options["ignore_duplicates"] is True
+    assert rows[0]["difficulty"] == 4 and storage.row_to_theme(rows[0])["difficulty"] == 3.5   # 표의 칸은 정수, 원래 값은 extra
+    assert storage.row_to_theme({**rows[0], "open_days_before": 0})["open_rule"]["days_before"] == 0

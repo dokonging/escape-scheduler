@@ -8,26 +8,31 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from datetime import date
-from typing import Any
+from typing import Any, Callable, Iterator
 
 # 모델은 여기 한 곳에서만 바꾼다. (Secrets 의 GEMINI_MODEL 로도 바꿀 수 있다)
 # 2026-12-30 공식 문서 기준: 정식 버전, 무료 등급 제공, 종료 예정일 없음
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 TIMEOUT_S = 15
 MAX_OUTPUT_TOKENS = 2048
+PHOTO_TIMEOUT_S, PHOTO_TOKENS = 40, 6000   # 사진은 읽는 데 오래 걸리고 답도 길다
+MAX_STEPS = 4        # 메시지 하나에 AI 를 부르는 최대 횟수
+MAX_TOOL_CALLS = 6   # 메시지 하나에 도구를 쓰는 최대 횟수
 
 
 class AIError(RuntimeError):
-    """화면에 그대로 보여 줄 수 있는 실패 사유. ``kind``: no_key / quota / auth / timeout / server / bad_response"""
+    """화면에 그대로 보여 줄 수 있는 실패 사유. ``kind``: no_key / quota / auth / timeout / server / bad_response / limit / bad_input"""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
         self.kind = kind
 
 
-def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None) -> dict[str, Any]:
-    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다."""
+@contextmanager
+def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
+    """Gemini 연결을 열고, 안에서 난 오류를 이유가 담긴 AIError 로 바꾼다."""
     if not key:
         raise AIError("no_key", "AI 키가 설정되지 않았습니다.")
     try:
@@ -36,21 +41,12 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
         from google.genai import errors, types
     except ImportError as exc:
         raise AIError("server", "AI 라이브러리를 불러오지 못했습니다.") from exc
-
     try:
         # with 로 닫지 않으면 요청마다 연결이 남는다
-        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000)) as client:
-            res = client.models.generate_content(
-                model=model or DEFAULT_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system,
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    max_output_tokens=MAX_OUTPUT_TOKENS,
-                ),
-            )
-            text = res.text
+        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout_s * 1000)) as client:
+            yield client
+    except AIError:
+        raise
     except errors.APIError as exc:
         print(f"[ai] Gemini 오류 코드 {exc.code}")
         if exc.code == 429:
@@ -64,6 +60,22 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
         print(f"[ai] 호출 실패: {type(exc).__name__}")
         raise AIError("server", "AI 서버에 연결하지 못했습니다.") from None
 
+
+def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None) -> dict[str, Any]:
+    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진."""
+    with _session(key, PHOTO_TIMEOUT_S if image else TIMEOUT_S) as client:
+        from google.genai import types
+
+        text = client.models.generate_content(
+            model=model or DEFAULT_MODEL,
+            contents=[types.Part.from_bytes(data=image, mime_type="image/jpeg"), prompt] if image else prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system,
+                response_mime_type="application/json",
+                response_json_schema=schema,
+                max_output_tokens=PHOTO_TOKENS if image else MAX_OUTPUT_TOKENS,
+            ),
+        ).text
     try:
         data = json.loads(text or "")
     except ValueError:
@@ -71,6 +83,53 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
     if not isinstance(data, dict):
         raise AIError("bad_response", "AI 응답을 읽지 못했습니다.")
     return data
+
+
+def run_tools(
+    prompt: str,
+    system: str,
+    tools: list[dict[str, Any]],
+    execute: Callable[[str, dict[str, Any]], dict[str, Any]],
+    key: str,
+    model: str | None = None,
+    allow: Callable[[], bool] = lambda: True,
+) -> str:
+    """AI 가 도구를 골라 쓰게 하고 마지막 답을 돌려준다.
+
+    도구 실행은 execute(이름, 인자)가 맡는다. AI 호출은 MAX_STEPS 번, 도구는 MAX_TOOL_CALLS 번을 넘지 못한다.
+    allow() 는 AI 를 부를 때마다 하루 한도를 확인한다.
+    """
+    used = 0
+    with _session(key) as client:
+        from google.genai import types
+
+        contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
+        declared = [types.Tool(function_declarations=[types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=t["parameters"]) for t in tools])]
+        for step in range(MAX_STEPS):
+            if not allow():
+                raise AIError("limit", "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다.")
+            finish = step == MAX_STEPS - 1 or used >= MAX_TOOL_CALLS   # 마지막에는 도구 없이 답만 하게 한다
+            res = client.models.generate_content(
+                model=model or DEFAULT_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    tools=declared,
+                    tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE" if finish else "AUTO")),
+                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                ),
+            )
+            calls = res.function_calls or []
+            if not calls or finish:
+                return "" if calls else (res.text or "").strip()
+            contents.append(res.candidates[0].content)   # AI 의 응답을 고치지 않고 그대로 돌려줘야 대화가 이어진다
+            parts = []
+            for call in calls:
+                used += 1
+                answer = execute(call.name or "", dict(call.args or {})) if used <= MAX_TOOL_CALLS else {"error": "도구 사용 횟수를 넘었습니다. 지금까지 아는 것으로 답하세요."}
+                parts.append(types.Part(function_response=types.FunctionResponse(id=call.id, name=call.name, response=answer)))
+            contents.append(types.Content(role="user", parts=parts))
+    return ""
 
 
 class DailyLimit:

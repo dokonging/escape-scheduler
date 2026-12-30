@@ -162,3 +162,81 @@ def test_store_submission_approves_every_theme(tmp_path):
     assert {t["id"] for t in ds["themes"]} == {"x", "y"} and ds["stores"][0]["sync"] == SYNC
     back = storage.row_to_theme(storage.theme_to_row(ds["themes"][0]))
     assert back["store"]["sync"] == SYNC and back["price_unknown"]
+
+
+# --------------------------------------------------------------------------- 소개글과 직접 입력
+ROOM = '''<div class="theme-pop-content"><div><h2 class="ff-bhs">만찬</h2><table><tr><th>지점</th><td>대구점</td></tr><tr><th>장르</th><td>스릴러</td></tr>
+<tr><th>난이도</th><td><div class="theme-pop-content-step size4 clear-b"></div></td></tr></table><p>초대장이
+ 도착했다.</p></div></div>'''
+THEME_PAGE = '<section class="theme-item"><div class="eveThemeInfo"><h2><span class="at1">#대구점</span> <span class="ff-bhs">잉카</span></h2><table><tr><th>난이도</th><td>4</td></tr></table><p>' + "가" * 300 + "</p></div></section>"
+
+
+def test_theme_intro_is_read_once_and_shortened():
+    assert timetable.parse_intros(ROOM) == {"만찬": {"intro": "초대장이 도착했다.", "genre": "스릴러", "difficulty": 4.0}}
+    calls = []
+
+    def get(url):
+        calls.append(url)
+        if url.endswith("/room"):
+            raise timetable.TimetableError("없음")
+        return url, THEME_PAGE
+
+    store = {"id": "x", "sync": {"kind": "eve", "base": "https://intro.example", "branch": "1"}}
+    themes = [{"name": "잉카", "genre": "모험", "difficulty": None}, {"name": "없는 테마"}]
+    out = timetable.add_intros(store, themes, get)
+    assert len(out[0]["intro"]) == timetable.INTRO_LENGTH + 1 and out[0]["difficulty"] == 4 and out[0]["genre"] == "모험" and "intro" not in out[1]
+    timetable.add_intros(store, themes, get)
+    assert len(calls) == 2
+    assert timetable.add_intros({"id": "y", "sync": None}, themes, get) == themes
+
+
+def test_times_are_read_from_free_text():
+    assert timetable.read_times("10:30, 12시 오후 1시 반 / 21시 5분") == (["10:30", "12:00", "13:30", "21:05"], [])
+    assert timetable.read_times("10:30, 나중에") == (["10:30"], ["나중에"]) and timetable.read_times("25:00")[1]
+
+
+def test_manual_timetable_fills_only_unread_days():
+    store = {"id": "s", "name": "매장"}
+    theme = {"id": "t", "name": "가", "duration_min": 60, "time_slots": ["10:00"], "time_slots_by_date": {"d1": ["10:00"], "d2": ["10:00"]}, "slot_source": {"d1": {"kind": "live"}, "d2": {"kind": "saved"}}}
+    entry = {"name": "가", "duration_min": 70, "genre": None, "times": {"*": ["12:00"]}}
+    out = timetable.apply_manual(store, [theme], {"t": entry, "n": {**entry, "name": "나"}}, ["d1", "d2"])
+    assert out[0]["time_slots_by_date"] == {"d1": ["10:00"], "d2": ["12:00"]} and out[0]["duration_min"] == 60
+    assert out[1]["id"] == "n" and out[1]["duration_min"] == 70 and out[1]["slot_source"]["d1"] == {"kind": "manual"}
+
+
+# --------------------------------------------------------------------------- 사진
+def photo(fmt="PNG", size=(3000, 1000)):
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", size, "white").save(out, fmt)
+    return out.getvalue()
+
+
+def test_photo_is_checked_and_shrunk(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from ai import client, read_photo
+
+    small = Image.open(io.BytesIO(read_photo.shrink(photo())))
+    assert small.format == "JPEG" and small.width == read_photo.SIDE
+    for bad in (b"<svg/>", photo("GIF"), b"x" * (read_photo.MAX_BYTES + 1)):
+        with pytest.raises(client.AIError):
+            read_photo.shrink(bad)
+    seen = {}
+
+    def fake(prompt, system, schema, key, model=None, image=None):
+        seen["image"] = image
+        return {"themes": [
+            {"name": " 만찬 ", "duration_min": 60, "genre": "스릴러", "open_times": ["12:20", "9:05", "25:00", "14:40"], "closed_times": ["14:40"]},
+            {"name": "", "duration_min": 60, "genre": None, "open_times": ["12:00"], "closed_times": []},
+            {"name": "시각 없음", "duration_min": 9999, "genre": None, "open_times": [], "closed_times": []},
+        ]}
+
+    monkeypatch.setattr(client, "generate_json", fake)
+    assert read_photo.read(photo(), "key") == [{"name": "만찬", "duration_min": 60, "genre": "스릴러", "times": ["09:05", "12:20"], "closed": ["14:40"]}]
+    assert seen["image"][:2] == b"\xff\xd8"
