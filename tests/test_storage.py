@@ -262,6 +262,9 @@ def test_supabase_settings_keep_each_other():
     data = st.dataset()
     assert db["settings"]["stores"]["plus_escape"]["name"] == "플러스" and data["regions"] == {"인천": ["부평"]} and db["settings"]["areas"]
     assert any(x["id"] == "store_new" for x in data["stores"])
+    st.save_layout({"경상": ["대구"]}, {"plus_escape": {"region": "경상", "area": "대구"}})
+    moved = next(x for x in st.dataset()["stores"] if x["id"] == "plus_escape")
+    assert (moved["region"], moved["area"], moved["name"]) == ("경상", "대구", "플러스") and st.dataset()["regions"] == {"경상": ["대구"]}
     db["down"], before = True, len(db["writes"])
     with pytest.raises(storage.StorageError):   # 지금 값을 못 읽었으면 덮어쓰지 않는다
         st.save_areas({"x": "y"})

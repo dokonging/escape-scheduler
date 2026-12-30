@@ -322,6 +322,28 @@ def test_mentioned_area_loads_its_stores(monkeypatch: pytest.MonkeyPatch):
 
 
 # --------------------------------------------------------------------------- 매장 등록과 운영진
+@pytest.fixture
+def tables(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """표 편집 흉내: tables["표 key 앞부분"] = 줄 목록을 받아 고친 목록을 돌려주는 함수"""
+    edits: dict = {}
+    real = streamlit.data_editor
+
+    def editor(data, **kwargs):
+        out = [dict(r) for r in real(data, **kwargs)]
+        for prefix, change in edits.items():
+            if kwargs["key"].startswith(prefix):
+                out = change(out)
+        return out
+
+    monkeypatch.setattr(streamlit, "data_editor", editor)
+    return edits
+
+
+def set_row(name: str, **values):
+    """이름이 같은 줄의 칸을 바꾼다."""
+    return lambda rows: [{**r, **values} if name in (r.get("매장"), r.get("테마"), r.get("지금 분류")) else r for r in rows]
+
+
 def admin(at: AppTest, password: str = "testpw") -> AppTest:
     at.button(key="open_admin").click()
     run(at)
@@ -362,31 +384,57 @@ def test_name_only_without_ai_goes_to_admin(data_dir: Path):
     assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["payload"]["name"] == "없는 방탈출"
 
 
-def test_admin_sets_areas_and_visitors_see_them(data_dir: Path):
+def test_admin_edits_classes_in_a_table(data_dir: Path, tables: dict):
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
     admin(run(at))
-    assert any("검토 대기" in m.value for m in at.markdown) and not at.dataframe   # 현황은 숫자만
-    at.selectbox(key="area_region").set_value("서울")
+    assert any("검토 대기" in m.value for m in at.markdown)
+    # 이름 바꾸기 + 추가
+    tables["class_table"] = lambda rows: set_row("서울 > 홍대", **{"세부 지역": "홍대입구"})(rows) + [{"큰 분류": " 서울 ", "세부 지역": "건대", "매장": None, "지금 분류": None}, {"큰 분류": "잘못된지역", "세부 지역": None, "매장": None, "지금 분류": float("nan")}]
     run(at)
-    next(b for b in at.button if "매장 세부 지역 저장" in b.label).click()
+    at.button(key="class_save").click()
     run(at)
-    saved = json.loads((data_dir / "areas.json").read_text(encoding="utf-8"))
-    assert saved["seoul_escape_hongdae"] == "홍대" and "plus_escape" not in saved
-    at.text_input(key="region_areas_서울").set_value("건대")
-    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    tables.clear()
+    data = storage.LocalStorage(data_dir).dataset()
+    assert data["regions"]["서울"] == ["홍대입구", "건대"] and data["regions"]["잘못된지역"] == []
+    assert {x["area"] for x in data["stores"] if x["region"] == "서울"} == {"홍대입구"}
+    # 잘못 등록한 지역과 매장이 있는 분류 삭제
+    tables["class_table"] = lambda rows: [{**r, "🗑️": r["큰 분류"] == "잘못된지역"} for r in rows if r["지금 분류"] != "부산 > 서면"]   # 체크해서 지우기와 줄 지우기
     run(at)
-    assert any("매장이 쓰고 있는" in w.value for w in at.warning)          # 쓰는 중인 이름은 뺄 수 없다
-    at.text_input(key="region_areas_서울").set_value("홍대, 건대")
-    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    assert any("지운 분류에 있던 매장 1곳" in w.value for w in at.warning)
+    at.button(key="class_save").click()
     run(at)
-    at.selectbox(key="area_seoul_escape_hongdae").set_value("건대")
-    next(b for b in at.button if "매장 세부 지역 저장" in b.label).click()
+    tables.clear()
+    data = storage.LocalStorage(data_dir).dataset()
+    assert "잘못된지역" not in data["regions"] and "부산" not in data["regions"]
+    assert next(x for x in data["stores"] if x["id"] == "seoul_escape_seomyeon")["region"] == "기타"
+
+
+def test_admin_bundles_daegu_under_gyeongsang(data_dir: Path, tables: dict):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"] = "testpw"
+    admin(run(at))
+    at.multiselect(key="bundle_from").set_value(["대구", "부산"])
+    at.text_input(key="bundle_name").set_value("경상")
+    next(b for b in at.button if "묶고 저장" in b.label).click()
     run(at)
+    data = storage.LocalStorage(data_dir).dataset()
+    assert set(data["regions"]) == {"경상", "서울"} and set(data["regions"]["경상"]) == {"대구 동구", "대구 동성로", "부산 서면"}
+    # 매장 하나를 표에서 다른 분류로
+    at.segmented_control(key="area_part").set_value("🏠 매장별")
+    tables["store_class"] = set_row("리틀보이", 분류="경상 > 대구 동구")
+    run(at)
+    at.button(key="store_class_save").click()
+    run(at)
+    tables.clear()
+    assert next(x for x in storage.LocalStorage(data_dir).dataset()["stores"] if x["id"] == "littleboy_daegu")["area"] == "대구 동구"
+    # 이용자 화면: 경상 > 대구 동성로로 고르고, 대화에서는 여전히 '대구'라고 말해도 된다
     at = start(view="pick")
-    at.session_state["region"], at.session_state["area"] = "서울", "건대"
+    at.session_state["region"], at.session_state["area"] = "경상", "대구 동성로"
     run(at)
-    assert [b.key for b in at.button if b.key and b.key.startswith("store_")] == ["store_seoul_escape_hongdae"]
+    assert {b.key for b in at.button if b.key and b.key.startswith("store_")} == {"store_seoul_escape_daegu", "store_earth_escape_daegu"}
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 부산에서 접견 하고 싶어", confirm=False)
+    assert any(t["store_id"] == "seoul_escape_seomyeon" for t in at.session_state["known_themes"].values())
 
 
 def test_admin_korean_password_and_placeholder_lock():
@@ -519,7 +567,7 @@ def test_photo_rows_fill_the_form_for_review():
 
 
 # --------------------------------------------------------------------------- 운영진 목록
-def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatch: pytest.MonkeyPatch, tables: dict):
     def fake(sync, target, today, get=None):
         day = fake_eve(sync, target, today)
         day.update(kind="live", source_date=target.isoformat(), themes=[{**day["themes"][0], "name": "홍대유령", "slots": [{"time": "12:00", "available": False}, {"time": "14:00", "available": True}]}])
@@ -542,13 +590,12 @@ def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatc
     admin(at)
     at.button(key=f"cat_{sid}").click()
     run(at)
-    k = f"{sid}_{first['id']}"
-    at.number_input(key=f"ct_price_{k}").set_value(26000)
-    at.text_input(key=f"ct_table_{k}").set_value("3인 69,000")
+    tables["ct_table"] = set_row("홍대유령", **{"1인 가격": 26000.0, "인원별 총액": "3인 69,000"})
     at.number_input(key=f"ct_days_{sid}").set_value(7)
     at.time_input(key=f"ct_clock_{sid}").set_value(time(0, 0))
     save = lambda: (next(b for b in at.button if "테마 정보 저장" in b.label).click(), run(at))  # noqa: E731
     save()
+    tables.clear()
     t = stored()
     assert (t["price_per_person"], t["price_table"], t["price_unknown"]) == (26000, {"3": 69000}, False)
     assert t["open_rule"] == {"days_before": 7, "time": "00:00"} and not t["open_rule_unknown"] and t["checked_at"]
@@ -562,7 +609,7 @@ def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatc
 
     at.button(key="open_admin").click()
     run(at)
-    at.checkbox(key=f"ct_hidden_{k}").check()
+    tables["ct_table"] = set_row("홍대유령", 숨기기=True)
     save()
     assert stored()["hidden"]
     at = start("당일치기", view="pick")
@@ -601,16 +648,14 @@ def test_admin_registers_region_and_store_from_kakao(data_dir: Path, monkeypatch
     import api_clients
 
     asked = []
+    storage.LocalStorage(data_dir).save_regions({"인천": ["부평", "구월"]})
     monkeypatch.setattr(api_clients.KakaoLocalClient, "find_escape_rooms", lambda self, where, pages=3: asked.append(where) or [dict(HIT), {**HIT, "id": "78", "name": "플러스 이스케이프"}])
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"], at.secrets["KAKAO_REST_API_KEY"] = "testpw", "k"
     admin(run(at))
-    at.text_input(key="region_new_name").set_value("인천")
-    next(b for b in at.button if b.label == "지역 등록").click()
+    at.segmented_control(key="area_part").set_value("🔎 찾기")
     run(at)
-    assert at.session_state["area_region"] == "인천"
-    at.text_input(key="region_areas_인천").set_value("부평, 구월")
-    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    at.selectbox(key="area_region").set_value("인천")
     run(at)
     at.session_state["place_area_인천"] = "부평"
     run(at)

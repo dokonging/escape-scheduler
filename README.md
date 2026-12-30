@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-170%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-175%20passed-brightgreen)
 
 ---
 
@@ -74,7 +74,7 @@
 | **날짜별 시작/종료 제한** | "몇 시 이후 시작(`earliest`)" / "몇 시 이전 종료(`latest`)". 종료는 **익일(자정 이후)** 허용 |
 | **중간에 비울 시간** | 날짜마다 식사·약속 시간을 최대 4개까지 비움. 엔진을 바꾸지 않고, 겹치는 시작 시각을 미리 빼서 넣음. 앞뒤로 이동할 시간이 모자라면 경고 (`pace.without_busy`) |
 | **운영진 매장·테마 목록** | 이용자가 한 번 불러온 테마가 자동으로 쌓임(Supabase 는 service key 필요). 운영진이 가격, 예약 오픈, 매장 주소 등을 채우고 없어진 테마는 숨김. 이용자가 등록한 새 매장은 승인 뒤에 들어감 |
-| **지역 분류와 매장 찾기** | 운영진이 지역·세부 지역을 등록하고 카카오맵에서 방탈출 매장을 찾아 등록. 카카오 정책에 따라 장소 ID와 링크만 저장하고 이름은 직접 입력, 공식 사이트는 AI 검색으로 찾아 확인 |
+| **지역 분류와 매장 찾기** | 운영진이 큰 분류와 세부 지역을 표에서 추가·이름 변경·삭제하고 여러 분류를 하나로 묶음(매장도 함께 이동, `regions.py`). 카카오맵에서 방탈출 매장을 찾아 등록. 카카오 정책에 따라 장소 ID와 링크만 저장하고 이름은 직접 입력, 공식 사이트는 AI 검색으로 찾아 확인 |
 | **테마 검색** | 매장·테마·동네·장르 이름으로 찾기. 아직 읽지 않은 매장은 이용자가 누를 때만 조회 |
 | **시간표 직접 입력** | 자동 조회가 안 되는 매장은 시간표를 적거나 예약 화면 캡처를 올려 채움. AI 가 읽은 값은 확인하고 저장해야 쓰임 (`ai/read_photo.py`) |
 | **테마별 패기** | 일찍 끝낼 자신이 있는 테마에만 0~20분을 고름. 엔진에는 그만큼 줄인 소요시간을 넣고, 화면에는 원래 종료 시각과 실제로 일찍 끝내야 하는 시간을 표시 (`pace.py`) |
@@ -93,6 +93,7 @@ escape-scheduler/
 ├── app.py                        # Streamlit UI (대화 · 직접 고르기 · 운영진)
 ├── engine.py                     # ★ 핵심 스케줄링 엔진 (UI 코드 0줄, 순수 Python)
 ├── pace.py                       # 일정 스타일 기준 · 테마별 패기
+├── regions.py                    # 매장 분류(큰 분류 > 세부 지역) 편집 계산
 ├── travel.py                     # 이동수단 추천 · 매장을 옮길 때의 여유
 ├── ai/                           # 말로 짜는 AI 비서: client.py(Gemini 호출) · parse_request.py(조건 변환·검사) · agent.py(대화로 수정) · read_photo.py(캡처 사진 읽기)
 ├── storage.py                    # 데이터 계층: Supabase 실DB ↔ 로컬 JSON 자동 전환
@@ -139,7 +140,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 170개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 175개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -342,7 +343,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-170 passed
+175 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -366,9 +367,10 @@ $ python tests/test_engine.py
 | `test_api_clients.py` (16) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
 | `test_timetable_llm.py` (24) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
 | `test_pace.py` (11) | 고른 테마에만 패기 적용, 원래 종료 시각 표시, 매장을 옮길 때만 여유 적용, 날짜별 고른 분배, 이동수단 추천 |
+| `test_regions.py` (4) | 분류 이름 변경·이동·삭제·묶기, 매장이 사라지지 않음 |
 | `test_ai_agent.py` (24) | 도구 4개 제한, 확인 전 계산 차단, 호출 상한, 근거 없는 숫자 차단, 대화로 수정, 불가능할 때 대안 |
 | `test_ai_assistant.py` (37) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
-| `test_app_smoke.py` (27) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_app_smoke.py` (28) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.

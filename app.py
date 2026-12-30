@@ -22,7 +22,7 @@ import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo")
+LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "timetable", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo")
 
 
 def process_started() -> float:
@@ -62,6 +62,7 @@ import api_clients  # noqa: E402
 import engine  # noqa: E402
 import llm  # noqa: E402
 import pace  # noqa: E402
+import regions as region_tools  # noqa: E402
 import storage as storage_mod  # noqa: E402
 import timetable  # noqa: E402
 import travel  # noqa: E402
@@ -813,8 +814,9 @@ def load_mentioned(text: str) -> None:
     for x in dataset.get("stores", []):
         if (x.get("sync") or {}).get("kind") != "eve" or x["id"] in seen or saved_themes(x["id"]):
             continue
-        for rank, word in enumerate((x.get("name"), x.get("area"), x.get("region"))):
-            if len(norm(word)) >= 2 and norm(word) in flat:
+        area = str(x.get("area") or "")
+        for rank, words in enumerate(([x.get("name")], [area], area.split(), [x.get("region")])):   # '대구 동성로'는 '동성로'나 '대구'로도 찾는다
+            if any(len(norm(w)) >= 2 and norm(w) in flat for w in words):
                 hits.setdefault(rank, []).append(x["id"])
                 break
     ids = hits[min(hits)][:6] if hits else []   # 가장 구체적으로 말한 것만
@@ -1395,6 +1397,11 @@ def store_area(store: dict) -> str:
     return str(store.get("area") or store.get("district") or "기타")
 
 
+def guess_region(text: str) -> str | None:
+    city = timetable.guess_region(text)
+    return (region_tools.covered(region_map, city) or city) if city else None
+
+
 def region_tree() -> dict[str, list[str]]:
     """{지역: [세부 지역]}. 운영진이 등록한 분류에, 매장에 이미 쓰고 있는 이름을 더한다."""
     out = {k: list(v) for k, v in (dataset.get("regions") or {}).items()}
@@ -1619,7 +1626,7 @@ def register_store() -> None:
         if found and found["kind"] == "manual":
             name = st.text_input("매장 이름", value=found["name"], key="manual_store_name", max_chars=60)
             options = region_options
-            guess = timetable.guess_region(name)
+            guess = guess_region(name)
             region = st.selectbox("지역", options, index=options.index(guess) if guess in options else None, placeholder="지역을 골라 주세요", key="manual_store_region")
             address = st.text_input("주소 (선택, 이동시간 계산에 씁니다)", key="manual_store_address", max_chars=100)
             if st.button("✍️ 매장 추가하고 시간표 입력하기", type="primary", key="manual_store_add", disabled=not (name.strip() and region)):
@@ -1633,7 +1640,7 @@ def register_store() -> None:
                 ids = [b["id"] for b in branches]
                 branch = st.selectbox("지점", branches, index=ids.index(found["branch"]) if found.get("branch") in ids else 0, format_func=lambda b: b["name"], key="lookup_branch")
             options = region_options
-            guess = timetable.guess_region(f"{branch['name'] if branch else ''} {found['name']}")
+            guess = guess_region(f"{branch['name'] if branch else ''} {found['name']}")
             region = st.selectbox("지역", options, index=options.index(guess) if guess in options else None, placeholder="지역을 골라 주세요", key=f"lookup_region_{branch['id'] if branch else ''}")
             if st.button("➕ 이 매장 추가", type="primary", key="store_add", disabled=not region):
                 with st.spinner("🔄 시간표를 불러오는 중입니다"):
@@ -1728,7 +1735,8 @@ def run_schedule() -> None:
 # ---------------------------------------------------------------------------
 regions = sorted({x.get("region") or "기타" for x in dataset.get("stores", [])})
 region_map = region_tree()
-region_options = list(dict.fromkeys([*region_map, *timetable.REGION_HINTS, "기타"]))
+# 대구가 '경상 > 대구 동성로'처럼 다른 분류 아래에 있으면 따로 보여 주지 않는다
+region_options = list(dict.fromkeys([*region_map, *(h for h in timetable.REGION_HINTS if not region_tools.covered(region_map, h)), "기타"]))
 st.markdown(CSS, unsafe_allow_html=True)
 st.title("🔐 연방 스케줄러")
 
@@ -1879,13 +1887,11 @@ def read_site(url: str) -> tuple[dict | None, str | None]:
 
 def catalog_store_form(store: dict) -> None:
     sid = store["id"]
-    region = store.get("region") or "기타"
     show_html(f'<div class="es-sub">{map_link(store)} {booking_link(store.get("booking_url"))}</div>')
     with st.form(f"catalog_store_{sid}", border=False):
         name = st.text_input("매장 이름", value=store.get("name") or "", key=f"cs_name_{sid}", max_chars=60)
-        new_region = st.selectbox("지역", region_options, index=region_options.index(region) if region in region_options else None, key=f"cs_region_{sid}")
-        areas = region_map.get(region, [])
-        area = st.selectbox("세부 지역", ["", *areas], index=areas.index(store["area"]) + 1 if store.get("area") in areas else 0, format_func=lambda v: v or "정하지 않음", key=f"cs_area_{sid}", help="목록은 🗺️ 지역 탭에서 늘릴 수 있습니다.")
+        options = class_options()
+        place = st.selectbox("분류", options, index=options.index(region_tools.key_of(store)), format_func=region_tools.label, key=f"cs_class_{sid}", help="목록은 🗺️ 지역 탭에서 고칠 수 있습니다.")
         address = st.text_input("주소", value=store.get("address") or "", key=f"cs_address_{sid}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
         url = st.text_input("공식 사이트 · 예약 페이지", value=store.get("booking_url") or "", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 주소에 지점 번호(?branch=3)까지 넣어 주세요.")
         saved = st.form_submit_button("💾 매장 정보 저장")
@@ -1895,7 +1901,7 @@ def catalog_store_form(store: dict) -> None:
     if not name.strip() or (url and not re.match(r"https?://", url)):
         st.warning("매장 이름을 적고, 사이트는 https:// 로 시작하는 주소를 넣어 주세요.")
         return
-    info = {"name": name, "address": address, "booking_url": url, "region": new_region or region}
+    info = {"name": name, "address": address, "booking_url": url}
     if url and url != (store.get("booking_url") or ""):   # 주소가 바뀌면 자동 조회가 되는 곳인지 다시 본다
         with st.spinner("🔎 사이트를 확인하는 중입니다"):
             found, _ = read_site(url)
@@ -1909,9 +1915,8 @@ def catalog_store_form(store: dict) -> None:
 
     def save() -> None:
         store_obj.save_store_info(sid, info)
-        moved = info["region"] != region   # 지역을 옮기면 옛 세부 지역은 맞지 않는다
-        if moved or area != (store.get("area") or ""):
-            store_obj.save_areas({sid: "" if moved else area})
+        if place != region_tools.key_of(store):
+            store_obj.save_layout(region_map, {sid: {"region": place[0], "area": place[1]}})
 
     save_or_warn(save, "매장 정보를 저장했습니다.")
 
@@ -1999,34 +2004,51 @@ def register_panel(key: str, name: str = "", region: str | None = None, area: st
     return store
 
 
+def cell(value):
+    """표에서 비어 있는 칸(None, NaN)을 None 으로 맞춘다."""
+    return None if value is None or value != value else value
+
+
 def catalog_theme_form(store: dict, themes: list[dict]) -> None:
     sid = store["id"]
     rules = {(t["open_rule"]["days_before"], t["open_rule"]["time"]) for t in themes if t.get("open_rule") and not t.get("open_rule_unknown")}
     same = next(iter(rules)) if len(rules) == 1 else None
+    table = [
+        {
+            "테마": t["name"],
+            "채울 것": ", ".join(missing_info(t)) or "✅",
+            "1인 가격": t.get("price_per_person") or None,
+            "인원별 총액": ", ".join(f"{n}인 {v:,}" for n, v in (t.get("price_table") or {}).items()),
+            "소요(분)": int(t.get("duration_min") or 60),
+            "장르": t.get("genre") or "",
+            "최소": t.get("min_players"),
+            "최대": t.get("max_players"),
+            "시작 시각": ", ".join(t.get("time_slots") or []),
+            "숨기기": bool(t.get("hidden")),
+        }
+        for t in themes
+    ]
+    number = st.column_config.NumberColumn
     with st.form(f"catalog_themes_{sid}", border=False):
         st.markdown("**⏰ 예약 오픈** · 이 매장 테마 모두에 적용")
         with st.container(horizontal=True, key=f"daytime_open_{sid}"):
             days = st.number_input("며칠 전", 0, 90, value=int(same[0]) if same else None, key=f"ct_days_{sid}")
             clock = st.time_input("몇 시", value=time(*map(int, same[1].split(":"))) if same else None, step=300, key=f"ct_clock_{sid}")
         st.caption("테마마다 오픈 시각이 달라 비워 두었습니다. 비워 두면 지금 값을 그대로 둡니다." if len(rules) > 1 else "모르면 비워 두세요.")
-        rows = []
-        for t in themes:
-            k = f"{sid}_{t['id']}"
-            lack = missing_info(t)
-            with st.container(border=True):
-                st.markdown(f"**{plain(t['name'])}**" + (" · 🙈 숨김" if t.get("hidden") else "") + (f" · ✏️ {', '.join(lack)} 미확인" if lack else ""))
-                price = st.number_input("1인 가격(원)", 0, 500000, value=int(t["price_per_person"]) if t.get("price_per_person") else None, step=1000, key=f"ct_price_{k}", placeholder="모르면 비워 두세요")
-                table = st.text_input("인원별 총액 (다를 때만)", value=", ".join(f"{n}인 {v:,}" for n, v in (t.get("price_table") or {}).items()), key=f"ct_table_{k}", placeholder="예: 2인 50,000 / 3인 69,000", max_chars=200)
-                with st.expander("시간표, 소요시간, 장르, 인원, 숨기기"):
-                    times = st.text_input("시작 시각", value=", ".join(t.get("time_slots") or []), key=f"ct_times_{k}", max_chars=300)
-                    minutes = st.number_input("소요시간(분)", 10, 300, value=int(t.get("duration_min") or 60), step=5, key=f"ct_min_{k}")
-                    genre = st.text_input("장르", value=t.get("genre") or "", key=f"ct_genre_{k}", max_chars=40)
-                    low = st.number_input("최소 인원", 1, 20, value=t.get("min_players"), key=f"ct_low_{k}")
-                    high = st.number_input("최대 인원", 1, 20, value=t.get("max_players"), key=f"ct_high_{k}")
-                    hidden = st.checkbox("🙈 이용자에게 숨기기 (없어진 테마 등)", value=bool(t.get("hidden")), key=f"ct_hidden_{k}")
-                    if t.get("checked_at"):
-                        st.caption(f"마지막 수정 {t['checked_at']}")
-            rows.append((t, {"price": price, "table": table, "times": times, "minutes": minutes, "genre": genre, "low": low, "high": high, "hidden": hidden}))
+        rows = st.data_editor(
+            table, key=f"ct_table_{sid}_{ss.get('table_version', 0)}", hide_index=True, width="stretch", num_rows="fixed", disabled=["테마", "채울 것"],
+            column_config={
+                "테마": st.column_config.TextColumn(pinned=True),
+                "1인 가격": number(min_value=0, max_value=500000, step=100, format="localized", help="모르면 비워 두세요"),
+                "인원별 총액": st.column_config.TextColumn(help="인원마다 다를 때만. 예: 2인 50,000 / 3인 69,000", max_chars=200),
+                "소요(분)": number(min_value=10, max_value=300, step=1, required=True),
+                "최소": number(min_value=1, max_value=20, step=1),
+                "최대": number(min_value=1, max_value=20, step=1),
+                "시작 시각": st.column_config.TextColumn(width="medium", max_chars=300),
+                "숨기기": st.column_config.CheckboxColumn(help="없어진 테마처럼 이용자에게 보이지 않게 할 때"),
+            },
+        )
+        st.caption("칸을 두 번 눌러 고치세요. 표는 옆으로 밀 수 있습니다.")
         saved = st.form_submit_button("💾 테마 정보 저장", type="primary", width="stretch")
     if not saved:
         return
@@ -2035,21 +2057,22 @@ def catalog_theme_form(store: dict, themes: list[dict]) -> None:
         st.warning("예약 오픈은 며칠 전인지와 몇 시인지를 모두 적어 주세요.")
         return
     changed = []
-    for t, v in rows:
-        new, problem = catalog_update(t, v, rule)
+    for t, r in zip(themes, rows):
+        whole = lambda k, r=r: int(cell(r[k])) if cell(r[k]) else None  # noqa: E731
+        words = lambda k, r=r: str(cell(r[k]) or "")  # noqa: E731
+        new, problem = catalog_update(t, {"price": whole("1인 가격"), "table": words("인원별 총액"), "times": words("시작 시각"), "minutes": whole("소요(분)") or t.get("duration_min") or 60, "genre": words("장르"), "low": whole("최소"), "high": whole("최대"), "hidden": bool(cell(r["숨기기"]))}, rule)
         if problem:
             st.warning(f"{plain(t['name'])}: {problem}")
             return
         if new != t:
             changed.append({**new, "checked_at": today_kst().isoformat(), "store": store})
-    try:
+
+    def save() -> None:
         for t in changed:
             store_obj.upsert_theme(t)
-    except storage_mod.StorageError as exc:
-        st.error(str(exc))
-        return
-    ss.flash, ss.result = f"테마 {len(changed)}개를 저장했습니다." if changed else "바뀐 내용이 없습니다.", None
-    st.rerun()
+        ss.table_version = ss.get("table_version", 0) + 1
+
+    save_or_warn(save, f"테마 {len(changed)}개를 저장했습니다." if changed else "바뀐 내용이 없습니다.")
 
 
 def catalog_update(theme: dict, v: dict, rule: dict | None) -> tuple[dict, str | None]:
@@ -2077,38 +2100,109 @@ def catalog_update(theme: dict, v: dict, rule: dict | None) -> tuple[dict, str |
     return new, None
 
 
+def official_stores() -> list[dict]:
+    return [x for x in dataset.get("stores", []) if x["id"] not in ss.temp_stores]
+
+
+def class_options() -> list[tuple[str, str]]:
+    return list(dict.fromkeys([*region_tools.keys(region_map, official_stores()), *((r, "") for r in region_map)]))
+
+
+def save_classes(tree: dict, changes: dict, message: str) -> None:
+    def save() -> None:
+        store_obj.save_layout(tree, changes)
+        ss.table_version = ss.get("table_version", 0) + 1   # 표를 저장된 값으로 새로 그린다
+
+    save_or_warn(save, message + (f" 매장 {len(changes)}곳의 분류가 함께 바뀌었습니다." if changes else ""))
+
+
+AREA_TABS = ["🗂️ 분류 편집", "🏠 매장별", "🔎 찾기"]
+
+
 def admin_areas() -> None:
-    """지역 분류를 정하고, 그 지역의 방탈출 매장을 카카오맵에서 찾아 등록한다."""
-    with st.form("region_new", border=False, clear_on_submit=True):
-        new = st.text_input("➕ 새 지역 등록", key="region_new_name", max_chars=20, placeholder="예: 인천")
-        if st.form_submit_button("지역 등록") and new.strip():
-            if new.strip() in region_map:
-                st.warning("이미 있는 지역입니다.")
+    """분류(큰 분류 > 세부 지역)를 고치고, 매장을 분류에 넣고, 카카오맵에서 새 매장을 찾는다."""
+    part = st.segmented_control("할 일", AREA_TABS, default=AREA_TABS[0], key="area_part", label_visibility="collapsed") or AREA_TABS[0]
+    if part == AREA_TABS[0]:
+        edit_classes()
+    elif part == AREA_TABS[1]:
+        edit_store_classes()
+    else:
+        names = list(region_map)
+        region = st.selectbox("📍 큰 분류", names, key="area_region")
+        place_search(region, region_map[region])
+
+
+def edit_classes() -> None:
+    stores = official_stores()
+    items = region_tools.keys(region_map, stores)
+    count = {k: sum(region_tools.key_of(x) == k for x in stores) for k in items}
+    st.markdown("**🗂️ 분류표** · 칸을 두 번 눌러 고치세요")
+    st.caption("이름을 바꾸면 그 분류의 매장도 함께 옮겨집니다. 지울 줄은 🗑️ 칸을 체크하고, 새 분류는 맨 아래 빈 줄에 적으세요.")
+    rows = st.data_editor(
+        [{"큰 분류": r, "세부 지역": a, "🗑️": False, "매장": count[(r, a)], "지금 분류": region_tools.label((r, a))} for r, a in items],
+        key=f"class_table_{ss.get('table_version', 0)}", num_rows="dynamic", hide_index=True, width="stretch", disabled=["매장", "지금 분류"],
+        column_config={"큰 분류": st.column_config.TextColumn(max_chars=20), "세부 지역": st.column_config.TextColumn(max_chars=20), "🗑️": st.column_config.CheckboxColumn(width="small", help="체크하고 저장하면 삭제됩니다"), "매장": st.column_config.NumberColumn(format="%d곳", width="small")},
+    )
+    names = {region_tools.label(k): k for k in items}
+    moved, added, problem = {}, [], None
+    for r in rows:
+        if cell(r.get("🗑️")):
+            continue
+        old, new = names.get(cell(r.get("지금 분류"))), (region_tools.clean(r.get("큰 분류")), region_tools.clean(r.get("세부 지역")))
+        if not new[0]:
+            if old or new[1]:
+                problem = "큰 분류가 빈 줄이 있습니다. 이름을 적거나 그 줄을 삭제해 주세요."
+            continue
+        if old:
+            moved[old] = new
+        else:
+            added.append(new)
+    tree, changes, lost = region_tools.regroup(stores, moved, added)
+    if problem:
+        st.warning(problem)
+    elif tree != region_tools.tree_of(items) or changes:
+        if lost:
+            st.warning(f"지운 분류에 있던 매장 {len(lost)}곳은 '세부 지역 없음'이나 '기타'로 옮겨집니다: " + ", ".join(plain(x) for x in lost[:5]) + (" 등" if len(lost) > 5 else ""))
+        st.info(f"✏️ 아직 저장하지 않았습니다. 저장하면 매장 {len(changes)}곳의 분류가 바뀝니다.")
+        if st.button("💾 분류 저장", type="primary", width="stretch", key="class_save"):
+            save_classes(tree, changes, "분류를 저장했습니다.")
+
+    with st.form("class_bundle", border=True):
+        st.markdown("**🧩 여러 분류를 하나로 묶기** · 예: 대구와 부산을 경상으로")
+        chosen = st.multiselect("묶을 큰 분류", list(region_map), key="bundle_from", placeholder="골라 주세요")
+        name = region_tools.clean(st.text_input("새 큰 분류 이름", key="bundle_name", max_chars=20, placeholder="예: 경상"))
+        keep = st.checkbox("세부 지역 앞에 원래 이름 붙이기 (동성로 → 대구 동성로)", value=True, key="bundle_keep")
+        if st.form_submit_button("🧩 묶고 저장"):
+            if not chosen or not name:
+                st.warning("묶을 분류를 고르고 새 이름을 적어 주세요.")
             else:
-                ss.next_area_region = new.strip()
-                save_or_warn(lambda: store_obj.save_regions({**region_map, new.strip(): []}), f"{new.strip()} 지역을 등록했습니다.")
-    if ss.get("next_area_region") in region_map:
-        ss.area_region = ss.pop("next_area_region")
-    region = st.selectbox("📍 지역", list(region_map), key="area_region")
-    areas, items = region_map[region], [x for x in stores_in(region) if x["id"] not in ss.temp_stores]
-    with st.form(f"region_form_{region}", border=False):
-        text = st.text_input("세부 지역 (쉼표로 구분)", value=", ".join(areas), key=f"region_areas_{region}", max_chars=300, placeholder="예: 홍대, 건대, 강남")
-        if st.form_submit_button("💾 세부 지역 저장"):
-            wanted = [x.strip() for x in text.split(",") if x.strip()]
-            used = sorted({x["area"] for x in items if x.get("area")} - set(wanted))
-            if used:
-                st.warning(f"매장이 쓰고 있는 세부 지역은 뺄 수 없습니다: {', '.join(used)}. 매장의 세부 지역을 먼저 바꿔 주세요.")
-            else:
-                save_or_warn(lambda: store_obj.save_regions({**region_map, region: wanted}), f"{region}의 세부 지역을 저장했습니다.")
-    if not items and region in (dataset.get("regions") or {}) and st.button(f"🗑️ {region} 지역 삭제", key="region_delete"):
-        save_or_warn(lambda: store_obj.save_regions({k: v for k, v in region_map.items() if k != region}), f"{region} 지역을 삭제했습니다.")
-    if items and areas:
-        with st.expander(f"🏠 매장 {len(items)}곳의 세부 지역 정하기"):
-            with st.form(f"area_form_{region}", border=False):
-                picked = {x["id"]: st.selectbox(plain(x["name"]), ["", *areas], index=areas.index(x["area"]) + 1 if x.get("area") in areas else 0, format_func=lambda v: v or "정하지 않음", key=f"area_{x['id']}") for x in items}
-                if st.form_submit_button("💾 매장 세부 지역 저장", type="primary"):
-                    save_or_warn(lambda: store_obj.save_areas(picked), f"{region} 매장의 세부 지역을 저장했습니다.")
-    place_search(region, areas)
+                tree, changes, _ = region_tools.regroup(stores, region_tools.bundle(items, chosen, name, keep))
+                save_classes(tree, changes, f"{', '.join(chosen)}을(를) {name}(으)로 묶었습니다.")
+
+
+def edit_store_classes() -> None:
+    themes: dict[str, int] = {}
+    for t in store_obj.dataset().get("themes", []):
+        themes[t.get("store_id")] = themes.get(t.get("store_id"), 0) + 1
+    options = {region_tools.label(k): k for k in class_options()}
+    region = st.pills("📍 큰 분류 (안 고르면 전체)", list(region_map), key="class_region")
+    stores = sorted((x for x in official_stores() if not region or region_tools.key_of(x)[0] == region), key=lambda x: (*region_tools.key_of(x), str(x.get("name"))))
+    if not stores:
+        st.info("이 분류에는 매장이 없습니다.")
+        return
+    st.markdown(f"**🏠 매장 {len(stores)}곳** · 분류 칸을 두 번 눌러 고르세요")
+    rows = st.data_editor(
+        [{"매장": x["name"], "분류": region_tools.label(region_tools.key_of(x)), "시간표": "🔄 자동" if timetable.is_live(x) else "✍️ 직접", "테마": themes.get(x["id"], 0), "주소": x.get("address") or ""} for x in stores],
+        key=f"store_class_{region}_{ss.get('table_version', 0)}", num_rows="fixed", hide_index=True, width="stretch", disabled=["매장", "시간표", "테마", "주소"],
+        column_config={"매장": st.column_config.TextColumn(pinned=True), "분류": st.column_config.SelectboxColumn(options=list(options), required=True, width="medium"), "테마": st.column_config.NumberColumn(format="%d개", width="small")},
+    )
+    changes = {}
+    for x, r in zip(stores, rows):
+        new = options.get(cell(r["분류"]))
+        if new and new != region_tools.key_of(x):
+            changes[x["id"]] = {"region": new[0], "area": new[1]}
+    if st.button(f"💾 매장 {len(changes)}곳의 분류 저장" if changes else "💾 바뀐 매장이 없습니다", type="primary", width="stretch", key="store_class_save", disabled=not changes):
+        save_classes(region_map, changes, "저장했습니다.")
 
 
 def place_search(region: str, areas: list[str]) -> None:
@@ -2118,7 +2212,9 @@ def place_search(region: str, areas: list[str]) -> None:
         st.info("`KAKAO_REST_API_KEY` secret 을 넣으면 쓸 수 있습니다.")
         return
     area = st.pills("어디에서 찾을까요?", areas, key=f"place_area_{region}") if areas else None
-    where = f"{region} {area}" if area else region
+    where = region_tools.map_query(region, area)
+    if areas and not area and region in region_tools.BROAD:
+        st.caption("세부 지역을 고르면 더 정확하게 찾습니다.")
     if st.button(f"🔎 {where} 방탈출 찾기", type="primary", key="place_find"):
         with st.spinner("🔎 카카오맵에서 찾는 중입니다"):
             try:
@@ -2217,7 +2313,7 @@ def admin_review() -> None:
             if payload.get("type") == "store" and not items:   # 이름이나 주소만 온 제보: 빈칸을 채워 등록한다
                 with st.expander("✏️ 확인해서 등록하기", expanded=len(pending) == 1):
                     sent = payload.get("store") or {}
-                    store = register_panel(f"s{sub_id}", name="" if re.match(r"https?://|\S+\.\S+", str(payload.get("name") or "")) else str(payload.get("name") or "")[:60], region=payload.get("region") or timetable.guess_region(str(payload.get("name") or "")), url=str(sub.get("source_url") or "")[:300], address=str(sent.get("address") or ""))
+                    store = register_panel(f"s{sub_id}", name="" if re.match(r"https?://|\S+\.\S+", str(payload.get("name") or "")) else str(payload.get("name") or "")[:60], region=payload.get("region") or guess_region(str(payload.get("name") or "")), url=str(sub.get("source_url") or "")[:300], address=str(sent.get("address") or ""))
                 if store:
                     save_or_warn(lambda sub_id=sub_id, memo=rv_note: store_obj.review_submission(sub_id, "approved", memo or None), f"{store['name']}을(를) 등록했습니다.")
                 if st.button("❌ 반려", key=f"reject_{sub_id}"):

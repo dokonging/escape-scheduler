@@ -16,6 +16,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Syntax check
-        run: python -m py_compile engine.py storage.py api_clients.py timetable.py llm.py pace.py travel.py app.py ai/*.py
+        run: python -m py_compile engine.py storage.py api_clients.py timetable.py llm.py pace.py travel.py regions.py app.py ai/*.py
       - name: Run tests
         run: pytest -q

@@ -237,6 +237,10 @@ class BaseStorage:
         """운영진이 정한 지역 분류 {지역: [세부 지역]} 전체를 저장한다."""
         raise NotImplementedError
 
+    def save_layout(self, regions: Mapping[str, Any], stores: Mapping[str, Mapping[str, str]]) -> None:  # pragma: no cover
+        """분류표와, 그에 따라 옮겨지는 매장들의 {"region","area"} 를 한 번에 저장한다."""
+        raise NotImplementedError
+
     def add_store(self, store: Mapping[str, Any]) -> None:  # pragma: no cover
         """테마가 아직 없는 매장도 목록에 등록한다."""
         raise NotImplementedError
@@ -341,6 +345,13 @@ class LocalStorage(BaseStorage):
         with self._lock:
             self._regions = clean_regions(regions)
             self._write_json(self.regions_path, self._regions)
+
+    def save_layout(self, regions: Mapping[str, Any], stores: Mapping[str, Mapping[str, str]]) -> None:
+        with self._lock:
+            self.save_regions(regions)
+            self.save_areas({k: v["area"] for k, v in stores.items()})
+            for k, v in stores.items():
+                self.save_store_info(k, {"region": v["region"]})
 
     def add_store(self, store: Mapping[str, Any]) -> None:
         with self._lock:
@@ -609,6 +620,14 @@ class SupabaseStorage(BaseStorage):
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(regions=clean_regions(regions)))
+
+    def save_layout(self, regions: Mapping[str, Any], stores: Mapping[str, Mapping[str, str]]) -> None:
+        def change(p: dict[str, Any]) -> None:
+            p["regions"] = clean_regions(regions)
+            p["areas"] = {**p["areas"], **clean_areas({k: v["area"] for k, v in stores.items()})}
+            p["stores"] = {**p["stores"], **{k: {**(p["stores"].get(k) or {}), "region": v["region"]} for k, v in stores.items()}}
+
+        self._save_settings(change)
 
     def add_store(self, store: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(added={store["id"]: dict(store), **p["added"]}))
