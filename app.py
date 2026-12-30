@@ -9,19 +9,42 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import importlib
+import os
 import re
+import sys
 from datetime import date, datetime, time, timedelta
 
 import streamlit as st
 
-import api_clients
-import engine
-import llm
-import storage as storage_mod
-import timetable
-from ai import agent as ai_agent
-from ai import client as ai_client
-from ai import parse_request as ai_request
+# 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
+# 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
+LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "ai.client", "llm", "ai.parse_request", "ai.agent")
+
+
+def refresh_modules() -> tuple[int, ...]:
+    """바뀐 모듈을 다시 읽고, 현재 코드의 버전(파일 수정 시각)을 돌려준다."""
+    versions = [os.stat(__file__).st_mtime_ns]
+    for name in LOCAL_MODULES:
+        module = sys.modules.get(name) or importlib.import_module(name)
+        changed = os.stat(module.__file__).st_mtime_ns
+        if getattr(module, "_loaded_mtime", changed) != changed:
+            module = importlib.reload(module)
+        module._loaded_mtime = changed
+        versions.append(changed)
+    return tuple(versions)
+
+
+CODE_VERSION = refresh_modules()
+
+import api_clients  # noqa: E402
+import engine  # noqa: E402
+import llm  # noqa: E402
+import storage as storage_mod  # noqa: E402
+import timetable  # noqa: E402
+from ai import agent as ai_agent  # noqa: E402
+from ai import client as ai_client  # noqa: E402
+from ai import parse_request as ai_request  # noqa: E402
 
 st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_icon="🔐", layout="centered")
 
@@ -226,6 +249,11 @@ def init_state() -> None:
     ss.setdefault("chat", [])          # 일정 고치기 대화 [{"role", "text"}]
     ss.setdefault("draft_from", "top") # 변경안이 나온 곳: 맨 위 입력창(top) 또는 대화(chat)
     ss.setdefault("draft", None)       # AI 가 만든 변경안. 확인 버튼을 누르기 전에는 아무것도 바꾸지 않는다
+    if ss.setdefault("code_version", CODE_VERSION) != CODE_VERSION:   # 업데이트 전에 만든 확인 카드는 버린다
+        ss.code_version = CODE_VERSION
+        if ss.draft:
+            ss.draft = None
+            ss.flash = "앱이 업데이트되었습니다. 요청을 한 번 더 보내 주세요."
     for key, value in OPT_DEFAULTS.items():
         ss.setdefault(key, value)
         ss[key] = ss[key]              # 조건 화면이 잠시 안 보여도 고른 값이 지워지지 않게 한다
@@ -571,7 +599,8 @@ def apply_draft(draft: dict) -> None:
     ss.trip = {"days": days, "style": draft["style"] or (ss.trip or {}).get("style") or "tight"}
     ss.editing = False
     for name, value in draft["options"].items():
-        ss[OPT_WIDGETS[name]] = value
+        if name in OPT_WIDGETS:   # 화면에 없는 조건은 무시한다
+            ss[OPT_WIDGETS[name]] = value
     for item in ss.cart.values():
         if item["day"]:
             old = old_dates[item["day"] - 1]

@@ -242,3 +242,29 @@ def test_infeasible_result_offers_ai_alternative_as_a_card(monkeypatch):
 def test_chat_is_hidden_without_key():
     at = start()
     assert not any(t.key == "chat_text" for t in at.text_input)
+
+
+# --------------------------------------------------------------------------- 앱이 켜진 채로 코드가 업데이트된 경우
+def test_card_from_older_version_does_not_crash():
+    from ai import parse_request as pr
+
+    at = start(GEMINI_API_KEY=KEY)
+    old = {**pr.empty_draft(), "options": {"mode": "taxi", "dinner_minutes": 60}}   # 식사 설정이 있던 버전의 변경안
+    at.session_state["draft"], at.session_state["draft_from"] = old, "top"
+    run(at)
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["opt_mode"] == "taxi"
+
+
+def test_card_is_dropped_and_modules_reload_when_code_changes():
+    import llm
+    from ai import parse_request as pr
+
+    at = start(GEMINI_API_KEY=KEY)
+    at.session_state["draft"], at.session_state["draft_from"] = {**pr.empty_draft(), "options": {"mode": "taxi"}}, "top"
+    at.session_state["code_version"] = (0,)
+    llm._loaded_mtime, llm.STYLES = 0, "옛 코드"
+    run(at)
+    assert at.session_state["draft"] is None and isinstance(llm.STYLES, dict)
+    assert any("업데이트" in t.value for t in at.toast)
