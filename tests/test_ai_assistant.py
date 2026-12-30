@@ -16,7 +16,7 @@ pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from ai import client, parse_request as pr  # noqa: E402
-from tests.test_app_smoke import APP, ask, data_dir, run, start  # noqa: E402,F401
+from tests.test_app_smoke import APP, ask, card, data_dir, has_button, run, start  # noqa: E402,F401
 
 D1, D2 = "2027-01-21", "2027-01-22"
 KEY = "test-secret-key-123"
@@ -205,6 +205,17 @@ def test_daily_limit_resets_next_day():
 
 
 # --------------------------------------------------------------------------- 화면
+def fresh(**secrets) -> AppTest:
+    at = AppTest.from_file(APP, default_timeout=60)
+    for k, v in secrets.items():
+        at.secrets[k] = v
+    return run(at)
+
+
+def said(at) -> str:
+    return at.session_state["chat"][-1]["text"]
+
+
 def test_confirm_then_calculate(monkeypatch):
     calls = []
 
@@ -213,14 +224,12 @@ def test_confirm_then_calculate(monkeypatch):
         return {"trip_dates": [D1, D2], "days": [{"date": D1, "earliest": "13:00"}], "mode": "taxi", "players": 3, "selected_theme_ids": ["seoul_gyeongyeon", "earth_inca"], "pinned_dates": [{"theme_id": "earth_inca", "date": D2}, {"theme_id": "seoul_gyeongyeon", "date": D1}]}
 
     monkeypatch.setattr(client, "generate_json", fake)
-    at = AppTest.from_file(APP, default_timeout=60)
-    at.secrets["GEMINI_API_KEY"] = KEY
-    run(at)
+    at = fresh(GEMINI_API_KEY=KEY)
     assert any("Google AI로 전송되니 개인정보를 적지 마세요" in c.value for c in at.caption)
     ask(at, "21일 오후 1시부터 ...", confirm=False)
     assert at.session_state["trip"] is None and at.session_state["result"] is None and at.session_state["opt_mode"] == "transit"
-    card = " ".join(m.value for m in at.markdown)
-    assert "13:00부터" in card and "🚕 택시" in card and "그대로 두는 조건" in " ".join(e.label for e in at.expander)
+    c = card(at)
+    assert {"⏰ 1/21(목) 13:00부터", "🚕 택시", "👥 3명"} <= set(c["changed"]) and "⏰ 1/22(금) 하루 종일" in c["kept"]
     at.button(key="ai_confirm").click()
     run(at)
     assert at.session_state["trip"]["days"][0] == {"date": D1, "start": "13:00", "end": None}
@@ -228,22 +237,33 @@ def test_confirm_then_calculate(monkeypatch):
     plan = at.session_state["result"]["plans"][0]
     assert plan["_violations"] == [] and [b["name"] for b in plan["days"][1]["themes"]] == ["잉카"]
     assert plan["days"][0]["themes"][0]["start_min"] >= 13 * 60
-    assert "플랜 A" in at.session_state["chat"][-1]["text"]   # AI 설명이 실패해도 엔진 결과로 요약한다
+    assert "플랜 A" in said(at)   # AI 설명이 실패해도 엔진 결과로 요약한다
     assert len(calls) == 1
-    # 날짜 수정 화면에 다녀와도 조건이 남는다
-    at.button(key="trip_edit").click()
+    # 다른 화면에 다녀와도 조건이 남는다
+    at.button(key="open_pick").click()
     run(at)
-    at.button(key="trip_next").click()
+    at.button(key="back_chat").click()
     run(at)
     assert at.session_state["opt_mode"] == "taxi" and at.session_state["opt_players"] == 3
 
 
-def test_question_only_has_no_confirm_and_markdown_is_escaped(monkeypatch):
-    monkeypatch.setattr(client, "generate_json", reply(missing_info=["몇 시부터요? ![x](https://evil.example/a.png)"], unsupported_requests=["후기 추천"]))
-    at = ask(start(GEMINI_API_KEY=KEY), "적당히", confirm=False)
-    assert not any(b.key == "ai_confirm" for b in at.button)
-    assert any("확인이 필요해요" in w.value and "![x](" not in w.value for w in at.warning)
-    assert any("후기 추천" in i.value for i in at.info)
+def test_question_has_no_card_and_answer_is_read_together(monkeypatch):
+    prompts = []
+
+    def fake(prompt, *a, **k):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {"missing_info": ["몇 시부터요? ![x](https://evil.example/a.png)"], "unsupported_requests": ["후기 추천"]}
+        return {"trip_dates": [D1], "every_day": {"earliest": "14:00"}}
+
+    monkeypatch.setattr(client, "generate_json", fake)
+    at = ask(fresh(GEMINI_API_KEY=KEY), "오후쯤 적당히", confirm=False)
+    assert at.session_state["draft"] is None and not has_button(at, "ai_confirm")
+    assert "몇 시부터요?" in said(at) and "후기 추천" in said(at)
+    assert not any("![x](" in m.value for m in at.markdown)
+    ask(at, "21일 2시부터", confirm=False)
+    assert "오후쯤 적당히" in prompts[1] and "21일 2시부터" in prompts[1]
+    assert "⏰ 14:00부터" in card(at)["changed"]
     at.button(key="ai_cancel").click()
     run(at)
     assert at.session_state["draft"] is None
@@ -254,8 +274,8 @@ def test_api_error_keeps_scheduler_working(monkeypatch):
         raise client.AIError("quota", "AI 무료 사용량을 모두 썼습니다.")
 
     monkeypatch.setattr(client, "generate_json", fail)
-    at = ask(start(GEMINI_API_KEY=KEY), "잉카 하고 싶어", confirm=False)
-    assert any("무료 사용량" in w.value for w in at.warning)
+    at = ask(fresh(GEMINI_API_KEY=KEY), "1월 21일 잉카 하고 싶어", confirm=False)
+    assert "무료 사용량" in said(at)
     at.button(key="ai_confirm").click()
     run(at)
     assert at.session_state["result"]["ok"]
@@ -263,17 +283,18 @@ def test_api_error_keeps_scheduler_working(monkeypatch):
 
 def test_session_limit_blocks_ai_but_not_scheduler(monkeypatch):
     monkeypatch.setattr(client, "generate_json", lambda *a, **k: pytest.fail("한도를 넘으면 AI 를 부르면 안 된다"))
-    at = start(GEMINI_API_KEY=KEY)
+    at = fresh(GEMINI_API_KEY=KEY)
     at.session_state["counts"] = {"ask": 30, "lookup": 0}
     ask(at, "잉카", confirm=False)
-    assert any("횟수를 넘었습니다" in w.value for w in at.warning)
+    assert "횟수를 넘었습니다" in said(at)
+    at = start(view="pick", GEMINI_API_KEY=KEY)
     at.session_state["region"] = "대구"
     run(at)
     at.button(key="store_earth_escape_daegu").click()
     run(at)
     at.button(key="add_earth_inca").click()
     run(at)
-    at.button(key="run_btn").click()
+    at.button(key="pick_done").click()
     run(at)
     assert at.session_state["result"]["ok"]
 
@@ -282,5 +303,12 @@ def test_app_daily_limit_blocks_ai(monkeypatch):
     monkeypatch.setattr(client.DailyLimit, "take", lambda self, today: False)
     seen = []
     monkeypatch.setattr(client, "generate_json", lambda p, s, c, key, m=None: seen.append(key) or (_ for _ in ()).throw(client.AIError("no_key", "키 없음")))
-    at = ask(start(GEMINI_API_KEY=KEY), "잉카", confirm=False)
-    assert seen == [""] and any("하루" in w.value or "오늘 앱 전체" in w.value for w in at.warning)
+    at = ask(fresh(GEMINI_API_KEY=KEY), "1월 21일 잉카", confirm=False)
+    assert seen == [""] and "오늘 앱 전체" in said(at)
+
+
+def test_simple_reading_understands_dates():
+    d, _ = pr.parse_request("1월 21일부터 1박 2일 잉카", ctx(trip=()), "")
+    assert d["trip_dates"] == [D1, D2] and not d["questions"]
+    d, _ = pr.parse_request("1월 21일은 오후 2시부터", ctx(), "")   # 여행 중 하루를 말한 것이지 날짜를 바꾼 것이 아니다
+    assert d["trip_dates"] is None and d["days"] == {D1: {"earliest": 840}}

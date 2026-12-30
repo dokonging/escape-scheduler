@@ -15,6 +15,7 @@
       "id": "plus_escape",
       "name": "플러스이스케이프",
       "region": "대구",
+      "area": "동구",
       "district": "동구",
       "address": "대구광역시 동구 장등로 36-1 6층",
       "lat": null,
@@ -28,6 +29,7 @@
       "id": "seoul_escape_daegu",
       "name": "서울이스케이프룸 대구 동성로점",
       "region": "대구",
+      "area": "동성로",
       "district": "중구",
       "address": "대구 중구 동성로6길 52",
       "lat": 35.8684411419823,
@@ -42,6 +44,7 @@
       "id": "earth_escape_daegu",
       "name": "지구별방탈출 대구점",
       "region": "대구",
+      "area": "동성로",
       "district": "중구",
       "address": "대구 중구 동성로 15-1 3~5층",
       "lat": 35.8683897704534,
@@ -53,37 +56,37 @@
       "note": "현장 결제(선입금 없음). 시작 15분 전 도착 필수."
     },
     {
-      "id": "littleboy_daegu", "name": "리틀보이", "region": "대구", "district": "중구",
+      "id": "littleboy_daegu", "name": "리틀보이", "region": "대구", "area": "동성로", "district": "중구",
       "address": "대구 중구 동성로3길 68 4층", "lat": null, "lng": null,
       "booking_url": "https://www.seoul-escape.com/reservation?branch=9", "note": "",
       "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "9"}
     },
     {
-      "id": "seoul_escape_hongdae", "name": "서울이스케이프룸 홍대점", "region": "서울", "district": "마포구",
+      "id": "seoul_escape_hongdae", "name": "서울이스케이프룸 홍대점", "region": "서울", "area": "홍대", "district": "마포구",
       "address": "서울 마포구 와우산로17길 11 3층", "lat": null, "lng": null,
       "booking_url": "https://www.seoul-escape.com/reservation?branch=1", "note": "",
       "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "1"}
     },
     {
-      "id": "earth_escape_hongdae_adventure", "name": "지구별방탈출 홍대어드벤처점", "region": "서울", "district": "마포구",
+      "id": "earth_escape_hongdae_adventure", "name": "지구별방탈출 홍대어드벤처점", "region": "서울", "area": "홍대", "district": "마포구",
       "address": "서울 마포구 와우산로21길 31 3층", "lat": null, "lng": null,
       "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=2", "note": "",
       "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "2"}
     },
     {
-      "id": "earth_escape_hongdae_lastcity", "name": "지구별방탈출 홍대라스트시티점", "region": "서울", "district": "마포구",
+      "id": "earth_escape_hongdae_lastcity", "name": "지구별방탈출 홍대라스트시티점", "region": "서울", "area": "홍대", "district": "마포구",
       "address": "서울 마포구 홍익로 10 지하2층", "lat": null, "lng": null,
       "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=4", "note": "",
       "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "4"}
     },
     {
-      "id": "earth_escape_hongdae_pictures", "name": "지구별방탈출 홍대픽처스점", "region": "서울", "district": "마포구",
+      "id": "earth_escape_hongdae_pictures", "name": "지구별방탈출 홍대픽처스점", "region": "서울", "area": "홍대", "district": "마포구",
       "address": "서울 마포구 양화로 156 지하2층", "lat": null, "lng": null,
       "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=5", "note": "",
       "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "5"}
     },
     {
-      "id": "seoul_escape_seomyeon", "name": "서울이스케이프룸 부산 서면점", "region": "부산", "district": "부산진구",
+      "id": "seoul_escape_seomyeon", "name": "서울이스케이프룸 부산 서면점", "region": "부산", "area": "서면", "district": "부산진구",
       "address": "부산 부산진구 서전로10번길 61 3층", "lat": null, "lng": null,
       "booking_url": "https://www.seoul-escape.com/reservation?branch=6", "note": "",
       "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "6"}

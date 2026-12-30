@@ -196,3 +196,21 @@ def test_theme_row_roundtrip():
         assert back.get("price_table") == theme.get("price_table")
         assert back.get("prepay_price_per_person") == theme.get("prepay_price_per_person")
         assert back["booking_url"] == theme["booking_url"]
+
+
+def test_areas_are_saved_and_applied(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    sid = "seoul_escape_hongdae"
+    assert {s["id"]: s for s in st.dataset()["stores"]}[sid]["area"] == "홍대"
+    st.save_areas({sid: "  건대   입구 "})
+    again = storage.LocalStorage(data_dir)
+    assert {s["id"]: s for s in again.dataset()["stores"]}[sid]["area"] == "건대 입구"
+    again.save_areas({sid: None})
+    assert {s["id"]: s for s in again.dataset()["stores"]}[sid]["area"] is None
+
+
+def test_supabase_areas_use_one_approved_row(data_dir: Path):
+    row = {"id": storage.SETTINGS_ID, "payload": {"areas": {"seoul_escape_hongdae": "건대"}}}
+    st = _supabase(data_dir, _FakeClient([]))
+    st._client = type("C", (), {"table": lambda self, name: _FakeQuery([row] if name == "submissions" else [], None)})()
+    assert {s["id"]: s for s in st.dataset()["stores"]}["seoul_escape_hongdae"]["area"] == "건대"

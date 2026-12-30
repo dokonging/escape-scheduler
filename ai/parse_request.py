@@ -86,7 +86,7 @@ def calendar_text(today: date) -> str:
 
 def build_prompt(text: str, ctx: dict[str, Any]) -> str:
     today = ctx["today"]
-    catalog = [{k: t.get(k) for k in ("id", "name", "store", "region", "genre", "min")} for t in ctx["catalog"]]
+    catalog = [{k: t.get(k) for k in ("id", "name", "store", "region", "area", "genre", "min")} for t in ctx["catalog"]]
     current = {"trip": ctx["trip"], "style": ctx["style"], "options": ctx["options"], "picked_theme_ids": list(ctx["cart"])}
     dump = lambda v: json.dumps(v, ensure_ascii=False)  # noqa: E731
     return (
@@ -185,6 +185,37 @@ def rebase_days(dates: list[str], trip: list[dict[str, Any]] | None) -> list[dic
     by_date = {d["date"]: d for d in old}
     empty = {"start": None, "end": None}
     return [{**(by_date.get(d) or (old[i] if i < len(old) else empty)), "date": d} for i, d in enumerate(dates)]
+
+
+def preview(ctx: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
+    """변경안을 이미 반영했다고 보았을 때의 상태. 확인 전에 이어서 한 말을 이 위에서 해석한다."""
+    names = {t["id"]: t["name"] for t in ctx["catalog"]}
+    dates = draft["trip_dates"] or [d["date"] for d in ctx["trip"] or []]
+    trip = rebase_days(dates, ctx["trip"])
+    for day in trip:
+        for name, field in (("earliest", "start"), ("latest", "end")):
+            if name in draft["days"].get(day["date"], {}):
+                value = draft["days"][day["date"]][name]
+                day[field] = engine.format_clock(value) if value is not None else None
+    cart = {k: v for k, v in {**ctx["cart"], **{t: names.get(t, "") for t in draft["add"]}}.items() if k not in draft["remove"]}
+    return {**ctx, "trip": trip or None, "options": {**ctx["options"], **draft["options"]}, "style": draft["style"] or ctx["style"], "cart": cart}
+
+
+def merge(old: dict[str, Any], new: dict[str, Any], cart: dict[str, Any], current: list[str]) -> dict[str, Any]:
+    """아직 확인하지 않은 변경안(old)에 이어서 한 말(new)을 합친다. 겹치면 나중에 한 말을 따른다."""
+    before = old["trip_dates"] or current
+    dates = new["trip_dates"] or before
+    moved = {d: d if d in dates else dates[i] if i < len(dates) else None for i, d in enumerate(before)}
+    out = {**new, "trip_dates": new["trip_dates"] or old["trip_dates"], "options": {**old["options"], **new["options"]}, "style": new["style"] or old["style"]}
+    out["days"] = {}
+    for source in ({moved.get(d): w for d, w in old["days"].items()}, new["days"]):
+        for d, window in source.items():
+            if d:
+                out["days"][d] = {**out["days"].get(d, {}), **window}
+    out["add"] = [t for t in dict.fromkeys(old["add"] + new["add"]) if t not in new["remove"] and t not in cart]
+    out["remove"] = [t for t in dict.fromkeys(old["remove"] + new["remove"]) if t in cart and t not in new["add"]]
+    out["pins"] = {t: d for t, d in {**{t: moved.get(d) for t, d in old["pins"].items()}, **new["pins"]}.items() if t not in new["remove"]}
+    return out
 
 
 def current_window(day: dict[str, Any] | None) -> tuple[int | None, int | None]:
@@ -287,11 +318,11 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             add.append(tid)
     draft["add"] = [t for t in add if t not in remove and t not in ctx["cart"]]
     draft["remove"] = [t for t in remove if t in ctx["cart"]]
-    draft["rejected"] += [f"'{u}'은 등록된 테마가 아닙니다. 아래 매장 목록에서 찾아 주세요." for u in dict.fromkeys(unknown)]
+    draft["rejected"] += [f"'{u}'은 찾지 못한 테마입니다. '홍대 지구별방탈출'처럼 지역이나 매장을 함께 적거나 테마 추가하기에서 골라 주세요." for u in dict.fromkeys(unknown)]
 
     draft["questions"] = list(dict.fromkeys(_texts(raw.get("missing_info")) + draft["questions"]))
     if not trip:
-        draft["questions"].insert(0, "언제 가시나요? 날짜를 덧붙여 적거나 아래에서 골라 주세요.")
+        draft["questions"].insert(0, "언제 가시나요? 예: 1월 21일부터 1박 2일")
     draft["rejected"] = list(dict.fromkeys(draft["rejected"]))
     draft["unsupported"] = _texts(raw.get("unsupported_requests"))
     if any(re.search(r"식사|점심|저녁|카페|밥|커피|휴식", u) for u in draft["unsupported"]) and MEAL_NOTE not in draft["unsupported"]:
@@ -302,11 +333,31 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 입구
 # ---------------------------------------------------------------------------
+def _rule_dates(text: str, today: date) -> list[str]:
+    """'1월 21일', '1/21', '1박 2일' 정도만 읽는다. 지난 날짜면 내년으로 본다."""
+    m = re.search(r"(?<!\d)(1[0-2]|[1-9])\s?(?:월|/)\s?([12]\d|3[01]|[1-9])(?!\d)", text)
+    if not m:
+        return []
+    try:
+        first = date(today.year, int(m.group(1)), int(m.group(2)))
+        if first < today:
+            first = first.replace(year=today.year + 1)
+    except ValueError:
+        return []
+    nights = re.search(r"([1-6])\s?박", text)
+    return [(first + timedelta(days=i)).isoformat() for i in range(int(nights.group(1)) + 1 if nights else 1)]
+
+
 def _rules_raw(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
     """AI 를 못 쓸 때 쓰는 간단 해석(llm.parse_rules)을 같은 형식으로 바꾼다."""
-    dates = [d["date"] for d in ctx["trip"] or []]
+    current = [d["date"] for d in ctx["trip"] or []]
+    trip_dates = _rule_dates(text, ctx["today"])
+    if len(trip_dates) == 1 and trip_dates[0] in current:   # 여행 중 하루를 가리킨 말이다
+        trip_dates = []
+    dates = trip_dates or current
     r = llm.parse_rules(text, ctx["catalog"], dates)
     return {
+        "trip_dates": trip_dates,
         "days": [{"date": dates[i - 1], "earliest": w["start"], "latest": w["end"]} for i, w in r["windows"].items()],
         "mode": r["mode"],
         "players": r["players"],

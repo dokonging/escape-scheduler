@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,20 @@ def submission_themes(sub: Mapping[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 공통 인터페이스
 # ---------------------------------------------------------------------------
+# 운영진이 정한 매장별 세부 지역은 submissions 표의 정해진 한 줄에 보관한다(새 표를 만들지 않아도 된다).
+# 방문자(anon)는 RLS 때문에 pending 으로만 넣을 수 있으므로, approved 인 이 줄은 운영진만 쓸 수 있다.
+SETTINGS_ID = "00000000-0000-4000-8000-000000000001"
+
+
+def with_areas(stores: list[dict[str, Any]], areas: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """매장 목록에 운영진이 정한 세부 지역을 입힌다."""
+    return [{**s, "area": areas[s["id"]] or None} if s.get("id") in areas else s for s in stores]
+
+
+def clean_areas(areas: Mapping[str, Any]) -> dict[str, str]:
+    return {str(k): re.sub(r"\s+", " ", str(v or "")).strip()[:20] for k, v in areas.items()}
+
+
 class BaseStorage:
     mode = "base"
     volatile = False
@@ -169,6 +184,10 @@ class BaseStorage:
         raise NotImplementedError
 
     def upsert_theme(self, theme: Mapping[str, Any]) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def save_areas(self, areas: Mapping[str, Any]) -> None:  # pragma: no cover
+        """{매장 id: 세부 지역} 전체를 저장한다."""
         raise NotImplementedError
 
     # --- 이동시간 캐시(travel_cache) ----------------------------------------
@@ -203,6 +222,11 @@ class LocalStorage(BaseStorage):
         self.submissions_path = self.data_dir / "submissions.json"
         self._lock = threading.RLock()
         self._travel_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.areas_path = self.data_dir / "areas.json"
+        try:
+            self._areas = clean_areas(json.loads(self.areas_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, AttributeError):
+            self._areas = {}
         with self._lock:
             self._dataset: dict[str, Any] = json.loads(self.themes_path.read_text(encoding="utf-8"))
             self._submissions: list[dict[str, Any]] = self._load_submissions()
@@ -233,7 +257,14 @@ class LocalStorage(BaseStorage):
     # --- 읽기 ---------------------------------------------------------------
     def dataset(self) -> dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self._dataset)
+            data = copy.deepcopy(self._dataset)
+            data["stores"] = with_areas(data.get("stores") or [], self._areas)
+            return data
+
+    def save_areas(self, areas: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._areas = {**self._areas, **clean_areas(areas)}
+            self._write_json(self.areas_path, self._areas)
 
     def list_submissions(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -446,13 +477,32 @@ class SupabaseStorage(BaseStorage):
                         }
                     )
                     known.add(sid)
-            data["stores"] = stores
+            data["stores"] = with_areas(stores, self._fetch_areas())
             self._cache["dataset"] = data
             self._cache_at = _t.monotonic()
             return copy.deepcopy(data)
 
+    def _fetch_areas(self) -> dict[str, str]:
+        if self.fallback_reason:   # 이미 연결에 실패했으면 다시 기다리지 않는다
+            return {}
+        try:
+            res = self._client.table("submissions").select("payload").eq("id", SETTINGS_ID).eq("status", "approved").limit(1).execute()
+            rows = getattr(res, "data", None) or []
+            return clean_areas(((rows[0].get("payload") or {}).get("areas") or {}) if rows else {})
+        except Exception as exc:  # noqa: BLE001 - 세부 지역이 없어도 앱은 동작한다
+            print(f"[storage] 세부 지역 조회 실패: {type(exc).__name__}")
+            return {}
+
+    def save_areas(self, areas: Mapping[str, Any]) -> None:
+        row = {"id": SETTINGS_ID, "status": "approved", "payload": {"type": "settings", "areas": {**self._fetch_areas(), **clean_areas(areas)}}, "source_url": "", "reviewed_at": now_iso()}
+        try:
+            self._writer().table("submissions").upsert(row).execute()
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError(f"세부 지역 저장에 실패했습니다. SUPABASE_SERVICE_KEY 가 필요합니다. ({exc})") from exc
+        self._invalidate_cache()
+
     def list_submissions(self, status: str | None = None) -> list[dict[str, Any]]:
-        q = self._client.table("submissions").select("*").order("created_at", desc=True)
+        q = self._client.table("submissions").select("*").neq("id", SETTINGS_ID).order("created_at", desc=True)
         if status:
             q = q.eq("status", status)
         res = q.execute()

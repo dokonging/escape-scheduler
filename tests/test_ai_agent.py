@@ -16,7 +16,7 @@ pytest.importorskip("streamlit")
 from google.genai import types  # noqa: E402
 
 from ai import agent, client  # noqa: E402
-from tests.test_app_smoke import run, start  # noqa: E402
+from tests.test_app_smoke import ask, card, run, start  # noqa: E402
 from tests.test_app_smoke import data_dir  # noqa: E402,F401
 
 D1, D2 = "2027-01-21", "2027-01-22"
@@ -124,7 +124,7 @@ def fake(monkeypatch, *answers):
 def test_tool_result_goes_back_with_same_id(monkeypatch):
     models = fake(monkeypatch, [("search_themes", {"query": "접견"})], "찾았습니다.")
     ran = []
-    assert client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: ran.append((n, a)) or {"count": 1}, KEY) == "찾았습니다."
+    assert client.run_tools_real("글", "규칙", agent.TOOLS, lambda n, a: ran.append((n, a)) or {"count": 1}, KEY) == "찾았습니다."
     assert ran == [("search_themes", {"query": "접견"})]
     sent = models.seen[1][2].parts[0].function_response
     assert (sent.id, sent.name, sent.response) == ("id0", "search_themes", {"count": 1})
@@ -133,7 +133,7 @@ def test_tool_result_goes_back_with_same_id(monkeypatch):
 def test_tool_loop_has_a_hard_limit(monkeypatch):
     models = fake(monkeypatch, [("search_themes", {"query": "x"})] * 4)
     ran = []
-    assert client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: ran.append(n) or {}, KEY) == ""
+    assert client.run_tools_real("글", "규칙", agent.TOOLS, lambda n, a: ran.append(n) or {}, KEY) == ""
     assert len(ran) == client.MAX_TOOL_CALLS and len(models.seen) <= client.MAX_STEPS and models.seen[-1][1] == "NONE"
 
 
@@ -141,13 +141,13 @@ def test_daily_limit_is_checked_on_every_ai_call(monkeypatch):
     fake(monkeypatch, [("search_themes", {"query": "x"})])
     left = [True, False]
     with pytest.raises(client.AIError) as e:
-        client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: {}, KEY, allow=lambda: left.pop(0))
+        client.run_tools_real("글", "규칙", agent.TOOLS, lambda n, a: {}, KEY, allow=lambda: left.pop(0))
     assert e.value.kind == "limit"
 
 
 # --------------------------------------------------------------------------- 화면
 def planned(*themes):
-    """테마를 담고 계산까지 마친 화면. AI 는 아직 쓰지 않는다."""
+    """테마를 담고 계산까지 마친 화면."""
     at = start(GEMINI_API_KEY=KEY)
     at.session_state["cart"] = {t: {"store_id": s, "name": n, "day": None} for t, s, n in themes}
     run(at)
@@ -155,13 +155,20 @@ def planned(*themes):
     return run(at)
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def fail(*a, **k):
+        raise client.AIError("server", "테스트")
+
+    monkeypatch.setattr(client, "run_tools_real", client.run_tools, raising=False)
+    monkeypatch.setattr(client, "run_tools", fail)
+
+
 THEMES = [("seoul_gyeongyeon", "seoul_escape_daegu", "접견"), ("seoul_manchan", "seoul_escape_daegu", "만찬"), ("earth_inca", "earth_escape_daegu", "잉카")]
 
 
 def send(at, text):
-    at.text_input(key="chat_text").set_value(text)
-    next(b for b in at.button if "보내기" in b.label).click()
-    return run(at)
+    return ask(at, text, confirm=False)
 
 
 def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
@@ -180,7 +187,9 @@ def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
     monkeypatch.setattr(client, "run_tools", ai)
     send(at, "두 번째 테마 빼고 더 여유 있게")
     assert second in at.session_state["cart"] and at.session_state["result"]["plans"][0] is not None   # 확인 전에는 그대로
-    assert at.session_state["trip"]["style"] == "tight" and len(at.chat_message) == 2
+    assert at.session_state["trip"]["style"] == "tight"
+    c = card(at)
+    assert len(c["changed"]) == 2 and "🌿 여유로운 일정" in c["changed"] and "👥 2명" in c["kept"]
     at.button(key="ai_confirm").click()
     run(at)
     assert second not in at.session_state["cart"] and at.session_state["trip"]["style"] == "relaxed"
@@ -205,8 +214,7 @@ def test_ai_failure_keeps_schedule(monkeypatch):
 
     monkeypatch.setattr(client, "run_tools", fail)
     send(at, "더 여유 있게")
-    assert any("무료 사용량" in w.value for w in at.warning)
-    assert at.session_state["result"]["ok"] and at.session_state["chat"] == []
+    assert "무료 사용량" in at.session_state["chat"][-1]["text"] and at.session_state["result"]["ok"]
 
 
 def test_message_limit(monkeypatch):
@@ -214,7 +222,7 @@ def test_message_limit(monkeypatch):
     monkeypatch.setattr(client, "run_tools", lambda *a, **k: pytest.fail("한도를 넘으면 AI 를 부르면 안 된다"))
     at.session_state["counts"] = {"ask": 30, "lookup": 0}
     send(at, "더 여유 있게")
-    assert any("횟수를 넘었습니다" in w.value for w in at.warning)
+    assert "횟수를 넘었습니다" in at.session_state["chat"][-1]["text"]
 
 
 def test_infeasible_result_offers_ai_alternative_as_a_card(monkeypatch):
@@ -239,9 +247,37 @@ def test_infeasible_result_offers_ai_alternative_as_a_card(monkeypatch):
     assert at.session_state["result"]["ok"]
 
 
-def test_chat_is_hidden_without_key():
+def test_waiting_card_is_given_to_ai_and_blocks_calculation(monkeypatch):
+    at = planned(*THEMES)
+    at.radio(key="ed_mode").set_value("taxi")   # 눌러서 바꾸고 아직 확인하지 않음
+    run(at)
+
+    def ai(prompt, system, tools, execute, key, model=None, allow=None):
+        assert '"mode": "taxi"' in prompt.split("현재 결과")[0]
+        assert "error" in execute("calculate_schedule", {})
+        return "어느 날을 말씀하시나요?"
+
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "시간도 좀")
+    assert card(at)["changed"] == ["🚕 택시"]   # 되묻기만 했으면 눌러 둔 변경은 남는다
+
+
+def test_rejected_values_are_always_told(monkeypatch):
+    at = planned(*THEMES)
+
+    def ai(prompt, system, tools, execute, key, model=None, allow=None):
+        execute("change_conditions", {"players": 50})
+        return "바꿔 보겠습니다."
+
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "50명")
+    assert at.session_state["draft"] is None and "1명에서 10명" in at.session_state["chat"][-1]["text"]
+
+
+def test_simple_chat_works_without_key():
     at = start()
-    assert not any(t.key == "chat_text" for t in at.text_input)
+    send(at, "대구 잉카, 3명")
+    assert {"➕ 잉카", "👥 3명"} <= set(card(at)["changed"])
 
 
 # --------------------------------------------------------------------------- 앱이 켜진 채로 코드가 업데이트된 경우
@@ -250,7 +286,7 @@ def test_card_from_older_version_does_not_crash():
 
     at = start(GEMINI_API_KEY=KEY)
     old = {**pr.empty_draft(), "options": {"mode": "taxi", "dinner_minutes": 60}}   # 식사 설정이 있던 버전의 변경안
-    at.session_state["draft"], at.session_state["draft_from"] = old, "top"
+    at.session_state["draft"] = old
     run(at)
     at.button(key="ai_confirm").click()
     run(at)
@@ -262,7 +298,7 @@ def test_card_is_dropped_and_modules_reload_when_code_changes():
     from ai import parse_request as pr
 
     at = start(GEMINI_API_KEY=KEY)
-    at.session_state["draft"], at.session_state["draft_from"] = {**pr.empty_draft(), "options": {"mode": "taxi"}}, "top"
+    at.session_state["draft"] = {**pr.empty_draft(), "options": {"mode": "taxi"}}
     at.session_state["code_version"] = (0,)
     llm._loaded_mtime, llm.STYLES = 0, "옛 코드"
     run(at)

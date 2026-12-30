@@ -51,6 +51,7 @@ SYSTEM = """너는 방탈출 일정 앱의 도우미다. 이미 만든 일정을
 - "첫 번째 테마", "두 번째 테마"는 기준 플랜의 no 순서다. 테마를 뺄 때는 excluded_theme_ids 에 그 테마의 id 를 적는다.
 - "더 여유 있게"는 style 을 relaxed 로, "더 빡빡하게"는 tight 로 바꾼다. 이미 그 값이면 시간대를 넓힐지, 테마를 뺄지 묻는다.
 - 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 시간은 days 에 적는다. 여행 날짜를 바꿀 때만 trip_dates 를 채운다.
+- "확인 대기 중인 변경안"이 있으면, 새 요청에 그 내용까지 합쳐 change_conditions 를 부른다. 사용자가 취소한 부분만 뺀다.
 - 뜻이 여러 가지로 읽히면 도구를 쓰지 말고 한 문장으로 되묻는다.
 - 일정이 나오지 않으면 결과의 reason, infeasible, suggestions 만 근거로 이유를 말하고, 해결할 변경안을 하나 만들어 제안한다.
 - 식사와 카페 시간은 따로 받지 않는다. 방탈출을 몇 시부터 몇 시 사이에 할지 알려 달라고 한다.
@@ -105,9 +106,11 @@ def plain_summary(summary: dict[str, Any], base: int = 0) -> str:
 class Toolbox:
     """AI 가 부른 도구를 실행한다. 화면 상태는 바꾸지 않고, 변경안은 draft 에만 담는다."""
 
-    def __init__(self, ctx: dict[str, Any], describe: Callable[[dict[str, Any]], list[str]], calculate: Callable[[], dict[str, Any]], check: Callable[[], dict[str, Any]]):
+    def __init__(self, ctx: dict[str, Any], describe: Callable[[dict[str, Any]], list[str]], calculate: Callable[[], dict[str, Any]], check: Callable[[], dict[str, Any]], pending: dict[str, Any] | None = None):
         self.ctx, self._describe, self._calculate, self._check = ctx, describe, calculate, check
-        self.draft: dict[str, Any] | None = None
+        self.pending = pending          # 이미 화면에 떠 있는, 아직 확인하지 않은 변경안
+        self.draft = pending
+        self.notes: list[str] = []      # 받아들이지 않은 값과 되물을 내용(답에 꼭 덧붙인다)
         self.outputs: list[dict[str, Any]] = []
         self._run = {"search_themes": self.search, "change_conditions": self.change, "calculate_schedule": self.calculate, "validate_schedule": self.check}
 
@@ -122,7 +125,7 @@ class Toolbox:
         limit = args.get("max_minutes")
         found = []
         for t in self.ctx["catalog"]:
-            text = " ".join(str(t.get(k) or "") for k in ("name", "store", "region", "genre")).lower()
+            text = " ".join(str(t.get(k) or "") for k in ("name", "store", "region", "area", "genre")).lower()
             if words and not all(w in text for w in words):
                 continue
             if isinstance(limit, int) and not isinstance(limit, bool) and (t.get("min") or 0) > limit:
@@ -132,7 +135,9 @@ class Toolbox:
 
     def change(self, args: dict[str, Any]) -> dict[str, Any]:
         draft = validate(args, self.ctx)
-        self.draft = draft if has_changes(draft) or draft["questions"] or draft["rejected"] else None
+        self.notes = draft["questions"] + draft["rejected"]
+        if has_changes(draft):
+            self.draft = draft
         changes = self._describe(draft) if has_changes(draft) else []
         return {"status": "사용자 확인 대기" if changes else "바뀌는 조건 없음", "changes": changes, "questions": draft["questions"], "rejected": draft["rejected"]}
 
@@ -166,12 +171,13 @@ def is_grounded(reply: str, evidence: str) -> bool:
     return facts(reply) <= known
 
 
-def build_chat_prompt(text: str, ctx: dict[str, Any], summary: dict[str, Any], history: list[dict[str, str]], base: int) -> str:
+def build_chat_prompt(text: str, ctx: dict[str, Any], summary: dict[str, Any], history: list[dict[str, str]], base: int, pending: dict[str, Any] | None = None) -> str:
     clean = lambda v: str(v).replace("<", " ").replace(">", " ")  # noqa: E731
     talk = "\n".join(f"{'사용자' if m['role'] == 'user' else '도우미'}: {clean(m['text'])}" for m in history[-MAX_HISTORY:])
     plans = summary.get("plans") or []
     label = plans[min(base, len(plans) - 1)]["plan"] if plans else "없음"
-    return f"기준 플랜: {label}\n현재 결과: {json.dumps(summary, ensure_ascii=False)}\n<대화>\n{talk}\n</대화>\n" + build_prompt(text, ctx)
+    waiting = {k: v for k, v in (pending or {}).items() if v and k in ("trip_dates", "days", "options", "style", "add", "remove", "pins")}
+    return f"기준 플랜: {label}\n확인 대기 중인 변경안(시각은 0시부터 센 분): {json.dumps(waiting, ensure_ascii=False) if waiting else '없음'}\n현재 결과: {json.dumps(summary, ensure_ascii=False)}\n<대화>\n{talk}\n</대화>\n" + build_prompt(text, ctx)
 
 
 def respond(
@@ -185,13 +191,13 @@ def respond(
     allow: Callable[[], bool] = lambda: True,
 ) -> str:
     """메시지 하나에 답한다. 조건 변경안은 box.draft 에 남는다. AI 를 못 쓰면 AIError 를 낸다."""
-    prompt = build_chat_prompt(text[:MAX_INPUT], box.ctx, summary, history, base)
+    prompt = build_chat_prompt(text[:MAX_INPUT], box.ctx, summary, history, base, box.pending)
     reply = client.run_tools(prompt, SYSTEM, TOOLS, box.execute, key, model, allow)
     options = box.ctx["options"]
     evidence = f"{prompt} {options.get('players')}명 {options.get('slack_min')}분 {len(box.ctx['trip'] or [])}일 " + json.dumps(box.outputs, ensure_ascii=False)
     if reply and is_grounded(reply, evidence):
         return reply[:600]
-    if box.draft:
+    if box.draft is not box.pending:
         return "말씀하신 내용을 아래 카드에 정리했습니다. 맞는지 확인해 주세요."
     latest = next((o for o in reversed(box.outputs) if "plans" in o or "reason" in o), summary)
     return plain_summary(latest, base)
