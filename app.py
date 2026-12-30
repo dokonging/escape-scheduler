@@ -198,7 +198,8 @@ def render_plan(plan: dict, ds: dict) -> None:
         rows = []
         for c in plan["cost_breakdown"]:
             note = f'<div class="es-sub">{esc(c["note"])}</div>' if c.get("note") else ""
-            rows.append(f'<div class="es-line"><div>{esc(c["name"])}{note}</div><b>{f"{c['total']:,}원" if c["total"] else "가격 미확인"}</b></div>')
+            price = f"{c['total']:,}원" if c["total"] else "가격 미확인"
+            rows.append(f'<div class="es-line"><div>{esc(c["name"])}{note}</div><b>{price}</b></div>')
         show_html("".join(rows))
         st.caption("정가와 선결제가 기준입니다. 조조, 심야, 연방 할인은 빠져 있을 수 있습니다.")
     with st.expander("📊 점수 근거"):
