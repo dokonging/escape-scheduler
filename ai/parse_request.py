@@ -24,11 +24,10 @@ MAX_INPUT = 500
 MAX_DAYS = 7          # 화면에서 고를 수 있는 최대 일정(6박 7일)과 같다
 MAX_AHEAD_DAYS = 365
 DAY_START, NIGHT_END = 6 * 60, 30 * 60   # 06:00 ~ 다음 날 06:00
-DEFAULT_MEAL_MIN = 60
+MEAL_NOTE = "식사와 카페 시간은 따로 비우지 않습니다. 방탈출을 몇 시부터 몇 시 사이에 할지 알려 주시면 그 시간 안에서만 잡습니다."
 
 _CLOCK = {"type": ["string", "null"], "description": "HH:MM. 자정을 넘긴 시각은 25:00 처럼 24를 더해 쓴다"}
-_MEAL = {"type": ["integer", "null"], "description": "식사로 비울 분. 0은 비우지 않음"}
-_WINDOW = {"earliest": _CLOCK, "latest": _CLOCK, "lunch_minutes": _MEAL, "dinner_minutes": _MEAL}
+_WINDOW = {"earliest": _CLOCK, "latest": _CLOCK}
 _STRINGS = {"type": "array", "items": {"type": "string"}}
 
 
@@ -64,8 +63,8 @@ SYSTEM = """너는 방탈출 일정 앱의 입력 도우미다. 사용자의 글
 - 오전/오후를 알 수 없는 시각도 묻는다. 단, 방탈출 시간으로 새벽이 부자연스러운 "1시부터"는 오후 1시로 본다.
 - 날짜는 달력을 보고 YYYY-MM-DD 로 적는다. "21일"처럼 달이 없으면 여행 날짜에 있는 21일, 없으면 앞으로 가장 가까운 21일이다. "다음 주"는 달력의 다음 주다.
 - 여행 날짜를 새로 정하거나 바꿀 때만 trip_dates 를 채운다. "1박 2일"이면 두 날짜를 모두 적는다.
-- 날짜를 말하지 않은 시간과 식사는 every_day 에, 특정 날짜의 것은 days 에 적는다.
-- 식사하겠다고만 하고 길이를 말하지 않으면 60, 안 먹겠다고 하면 0 이다.
+- 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 것은 days 에 적는다.
+- 식사, 카페, 휴식 시간은 이 앱이 받지 않는다. 그런 말은 unsupported_requests 에 적고, 그 말에서 방탈출 가능 시간을 짐작해 채우지 않는다.
 - "패기"는 slack_min 이다. "같은 매장끼리"는 prefer_same_store, "플랜 N개"는 max_plans 이다.
 - 테마는 목록의 id 만 쓴다. 목록에 없는 테마나 매장 이름은 unknown_themes 에 그대로 적는다. 같은 이름이 여러 매장에 있으면 묻는다.
 - 후기, 추천, 인기 순위, 예약 대행, 가격 흥정, 방탈출과 무관한 부탁은 unsupported_requests 에 짧게 적는다.
@@ -104,7 +103,7 @@ def empty_draft() -> dict[str, Any]:
     return {
         "trip_dates": None,    # 새 여행 날짜 목록(바꿀 때만)
         "days": {},            # {날짜: {"earliest","latest" 중 바뀌는 것(분)}}
-        "options": {},         # mode, players, slack_min, prefer_same_store, max_plans, lunch_minutes, dinner_minutes 중 바뀌는 것
+        "options": {},         # mode, players, slack_min, prefer_same_store, max_plans 중 바뀌는 것
         "style": None,
         "add": [],             # 담을 테마 id
         "remove": [],          # 뺄 테마 id
@@ -220,22 +219,6 @@ def _check_day(label: str, raw: dict[str, Any], current: dict[str, Any] | None, 
     return out
 
 
-def _check_meals(merged: dict[str, dict[str, Any]], ctx: dict[str, Any], draft: dict[str, Any]) -> None:
-    """식사 시간. engine.py 는 식사를 모든 날에 똑같이만 배치하므로, 날짜마다 다르면 적용하지 않고 되묻는다."""
-    for key, name in (("lunch_minutes", "점심"), ("dinner_minutes", "저녁")):
-        given = {d: w[key] for d, w in merged.items() if w.get(key) is not None}
-        if not given:
-            continue
-        if not all(_int_in(v, 20, 120) or (v == 0 and not isinstance(v, bool)) for v in given.values()):
-            draft["rejected"].append(f"{name} 시간은 20분에서 120분 사이여야 합니다.")
-            continue
-        values = {given.get(d, ctx["options"].get(key, 0)) for d in merged}
-        if len(values) == 1:
-            draft["options"][key] = values.pop()
-        else:
-            draft["questions"].append(f"식사 시간은 모든 날에 똑같이만 넣을 수 있습니다. {name}을 모든 날에 몇 분씩 비울까요?")
-
-
 def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     """AI(또는 규칙 해석)가 만든 값을 검사해 변경안(draft)으로 만든다."""
     draft = empty_draft()
@@ -243,7 +226,7 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     trip = _check_dates(raw, ctx, draft)
     current = {d["date"]: d for d in rebase_days(trip, ctx["trip"])}
 
-    # 날짜별 시간과 식사: 모든 날 공통 → 특정 날짜 순서로 덮어쓴다
+    # 날짜별 시간: 모든 날 공통 → 특정 날짜 순서로 덮어쓴다
     every = raw.get("every_day") if isinstance(raw.get("every_day"), dict) else {}
     merged: dict[str, dict[str, Any]] = {d: {k: every.get(k) for k in _WINDOW} for d in trip}
     for item in _list(raw.get("days")):
@@ -260,8 +243,6 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         checked = _check_day(engine.date_label_ko(d), window, current.get(d), draft)
         if checked:
             draft["days"][d] = checked
-
-    _check_meals(merged, ctx, draft)
 
     # 전체 조건
     limits = {"players": (1, 10, "인원은 1명에서 10명"), "slack_min": (0, 20, "패기는 0분에서 20분"), "max_plans": (1, 5, "플랜 수는 1개에서 5개")}
@@ -313,6 +294,8 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         draft["questions"].insert(0, "언제 가시나요? 날짜를 덧붙여 적거나 아래에서 골라 주세요.")
     draft["rejected"] = list(dict.fromkeys(draft["rejected"]))
     draft["unsupported"] = _texts(raw.get("unsupported_requests"))
+    if any(re.search(r"식사|점심|저녁|카페|밥|커피|휴식", u) for u in draft["unsupported"]) and MEAL_NOTE not in draft["unsupported"]:
+        draft["unsupported"].append(MEAL_NOTE)
     return draft
 
 
@@ -323,9 +306,7 @@ def _rules_raw(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
     """AI 를 못 쓸 때 쓰는 간단 해석(llm.parse_rules)을 같은 형식으로 바꾼다."""
     dates = [d["date"] for d in ctx["trip"] or []]
     r = llm.parse_rules(text, ctx["catalog"], dates)
-    meal = lambda v: None if v is None else DEFAULT_MEAL_MIN if v else 0  # noqa: E731
     return {
-        "every_day": {"lunch_minutes": meal(r["lunch"]), "dinner_minutes": meal(r["dinner"])},
         "days": [{"date": dates[i - 1], "earliest": w["start"], "latest": w["end"]} for i, w in r["windows"].items()],
         "mode": r["mode"],
         "players": r["players"],
@@ -334,6 +315,7 @@ def _rules_raw(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
         "excluded_theme_ids": r["exclude_ids"],
         "pinned_dates": [{"theme_id": t, "date": dates[day - 1]} for t, day in r["pins"].items()],
         "unknown_themes": r["unknown"],
+        "unsupported_requests": [MEAL_NOTE] if r["meal"] else [],
     }
 
 

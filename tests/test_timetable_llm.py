@@ -140,11 +140,11 @@ DAYS = ["2027-01-21", "2027-01-22"]
 
 def test_rules_understand_common_requests():
     r = llm.parse_rules("접견이랑 잉카 하고 싶어. 잉카는 첫날에. 저녁은 꼭 먹고 택시로 3명", CATALOG, DAYS)
-    assert (r["theme_ids"], r["pins"], r["players"], r["mode"], r["dinner"]) == (["a", "c"], {"c": 1}, 3, "taxi", True)
+    assert (r["theme_ids"], r["pins"], r["players"], r["mode"], r["meal"]) == (["a", "c"], {"c": 1}, 3, "taxi", True)
     r = llm.parse_rules("지구별 전부, 21일은 오후 2시 이후부터 여유롭게", CATALOG, DAYS)
     assert (r["theme_ids"], r["windows"], r["style"]) == (["c"], {1: {"start": "14:00", "end": None}}, "relaxed")
     r = llm.parse_rules("만찬은 빼고 접견, 밥은 안 먹어도 돼", CATALOG, DAYS)
-    assert (r["theme_ids"], r["exclude_ids"], r["dinner"]) == (["a"], ["b"], False)
+    assert (r["theme_ids"], r["exclude_ids"], r["meal"]) == (["a"], ["b"], True)
 
 
 def test_extracted_slots_must_exist_in_page(monkeypatch):

@@ -90,8 +90,7 @@ def clean_intent(raw: dict[str, Any], ids: set[str], n_days: int) -> dict[str, A
         "pins": {k: v for k, v in pins.items() if k not in exclude},
         "players": players if isinstance(players, int) and not isinstance(players, bool) and 1 <= players <= 10 else None,
         "mode": raw.get("mode") if raw.get("mode") in list(MODES) else None,
-        "lunch": raw.get("lunch") if isinstance(raw.get("lunch"), bool) else None,
-        "dinner": raw.get("dinner") if isinstance(raw.get("dinner"), bool) else None,
+        "meal": raw.get("meal") is True,
         "style": raw.get("style") if raw.get("style") in list(STYLES) else None,
         "windows": windows,
         "unknown": [str(u)[:40] for u in unknown[:5]],
@@ -103,11 +102,10 @@ def _norm(text: str) -> str:
 
 
 _NUM = {"혼자": 1, "둘": 2, "두": 2, "셋": 3, "세": 3, "넷": 4, "네": 4, "다섯": 5}
-_NO = r"[^.,!?\n]{0,8}(?:빼|말고|제외|싫|안\s?먹|안\s?할|필요\s?없|생략)"
 
 
 def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> dict[str, Any]:
-    """AI 없이 자주 쓰는 표현만 해석한다: 테마·매장 이름, 인원, 이동 수단, 식사, 일차, 시각."""
+    """AI 없이 자주 쓰는 표현만 해석한다: 테마·매장 이름, 인원, 이동 수단, 일차, 시각."""
     n_days = len(days)
     clauses = [c for c in re.split(r"[.,!?\n]|(?:하고|이고|고)\s", text) if c.strip()]
     raw: dict[str, Any] = {"theme_ids": [], "exclude_ids": [], "pins": [], "windows": []}
@@ -154,11 +152,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
     if m:
         raw["players"] = int(m.group(1)) if m.group(1) else _NUM[m.group(2)]
     raw["mode"] = "taxi" if "택시" in text else "walk" if re.search(r"걸어|도보", text) else "transit" if re.search(r"대중교통|버스|지하철", text) else None
-    for meal, words in (("lunch", "점심"), ("dinner", "저녁")):
-        if re.search(words + r"(?!\s?\d)", text):
-            raw[meal] = not re.search(words + _NO, text)
-        elif re.search(r"식사|밥", text):
-            raw[meal] = not re.search(r"(?:식사|밥)" + _NO, text)
+    raw["meal"] = bool(re.search(r"(?:점심|저녁)(?!\s?\d)|식사|밥|카페|커피", text))
     raw["style"] = "relaxed" if re.search(r"여유|느긋|천천", text) else "tight" if re.search(r"빡세|빡센|촘촘|꽉", text) else None
     return clean_intent(raw, {t["id"] for t in catalog}, n_days)
 

@@ -30,11 +30,9 @@ STYLE_LABELS = {"tight": "🔥 빡센 일정이 좋아요", "relaxed": "🌿 여
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
 MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 20, 300
-MEAL_CHOICES = [0, 30, 45, 60, 90]
-MEALS = {"lunch": "🍚 점심", "dinner": "🍽️ 저녁"}
-OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_lunch": 0, "opt_dinner": 0, "opt_slack": 0, "opt_same_store": True, "opt_max_plans": 3}
+OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_slack": 0, "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
-OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "slack_min": "opt_slack", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans", "lunch_minutes": "opt_lunch", "dinner_minutes": "opt_dinner"}
+OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "slack_min": "opt_slack", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
 
 # 색은 .streamlit/config.toml 의 테마와 맞춘다. 사용자 입력은 반드시 esc() 를 거쳐 HTML 에 넣는다.
 CSS = """
@@ -143,8 +141,6 @@ def timeline_html(day: dict) -> str:
             way = MODE_LABELS.get(b.get("mode"), "이동")
             est = " (추정)" if b.get("estimated") else ""
             out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">{esc(b["to_store_name"])}까지 {way} {b["minutes"]:.0f}분{est}</div>')
-        elif b["kind"] == "meal":
-            out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">🍽️ {esc(b["meal_label"])} {b["minutes"]}분 확보</div>')
     return "".join(out) + "</div>"
 
 
@@ -180,7 +176,7 @@ def render_plan(plan: dict, ds: dict) -> None:
     if violations:
         st.error("이 플랜은 조건에 맞지 않는 부분이 있습니다: " + " / ".join(violations))
     else:
-        show_html('<div class="es-ok">✅ 타임표, 이동시간, 식사, 시간 제한을 모두 지킨 일정입니다.</div>')
+        show_html('<div class="es-ok">✅ 타임표, 이동시간, 시간 제한을 모두 지킨 일정입니다.</div>')
     for w in plan.get("warnings") or []:
         st.warning(w)
 
@@ -207,7 +203,7 @@ def render_plan(plan: dict, ds: dict) -> None:
         items = [
             ("같은 매장 연방", "다음 타임을 바로 이어 할수록 높음", sb.get("same_store_bonus", 0)),
             ("빡센 테마 앞뒤 여유", "뒤 최대 30분, 앞 최대 20분", sb.get("tight_rest_bonus", 0)),
-            ("대기", "1분당 -0.2, 식사 시간 제외", sb.get("wait_penalty", 0)),
+            ("대기", "1분당 -0.2", sb.get("wait_penalty", 0)),
             ("패기 겹침", "1분당 -1.5", sb.get("overlap_penalty", 0)),
             ("일찍 마감", "종료 제한보다 일찍 끝날수록, 최대 90분", sb.get("finish_early_bonus", 0)),
             ("합계", "높을수록 좋은 플랜", plan["score"]),
@@ -342,7 +338,8 @@ def step_trip() -> None:
     default = date.fromisoformat(saved[0]["date"]) if saved else today + timedelta(days=14)
     start_day = st.date_input("첫날", value=max(default, today), min_value=today, key="trip_start", format="YYYY-MM-DD")
 
-    st.markdown("**⏰ 방탈출에 쓸 수 있는 시간**")
+    st.markdown("**⏰ 몇 시부터 몇 시 사이에 방탈출을 할까요?**")
+    st.caption("식사나 카페에 갈 시간은 빼고 적어 주세요. 이 시간 안에서만 일정을 잡습니다.")
     days = []
     for i in range(n_days):
         d = start_day + timedelta(days=i)
@@ -520,8 +517,6 @@ def option_text(name: str, value) -> str:
         "slack_min": lambda: f"⚡ 패기 {value}분",
         "prefer_same_store": lambda: "🏠 같은 매장 이어서" if value else "🏠 매장 순서 상관없음",
         "max_plans": lambda: f"🏆 플랜 {value}개",
-        "lunch_minutes": lambda: f"{MEALS['lunch']} " + (f"{value}분" if value else "안 비움"),
-        "dinner_minutes": lambda: f"{MEALS['dinner']} " + (f"{value}분" if value else "안 비움"),
     }[name]()
 
 
@@ -645,13 +640,13 @@ def step_ask() -> None:
             key="ask_text",
             max_chars=ai_request.MAX_INPUT,
             height=100,
-            placeholder="예: 21일 오후 1시부터, 저녁은 한 시간 먹고 택시로 다닐래. 잉카랑 접견 하고 싶어.",
+            placeholder="예: 21일 오후 1시부터, 밤 10시까지 택시로 다닐래. 잉카랑 접견 하고 싶어.",
             label_visibility="collapsed",
         )
         if has_ai_key():
             st.caption("🔒 입력한 내용은 Google AI로 전송되니 개인정보를 적지 마세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다.")
         else:
-            st.caption("지금은 AI가 꺼져 있어 테마 이름, 인원, 식사처럼 간단한 표현만 읽습니다.")
+            st.caption("지금은 AI가 꺼져 있어 테마 이름, 인원, 시간처럼 간단한 표현만 읽습니다.")
         asked = st.form_submit_button("✨ 조건으로 바꾸기", type="primary", width="stretch")
     if asked and text.strip():
         with st.spinner("💭 요청을 읽는 중입니다"):
@@ -837,9 +832,6 @@ def step_options() -> None:
     c1, c2 = st.columns(2)
     c1.number_input("👥 인원", min_value=1, max_value=10, step=1, key="opt_players")
     c2.selectbox("이동 수단", list(MODE_LABELS), format_func=MODE_LABELS.get, key="opt_mode")
-    for col, (meal, name) in zip(st.columns(2), MEALS.items()):
-        choices = sorted({*MEAL_CHOICES, ss[f"opt_{meal}"]})
-        col.selectbox(f"{name} 시간", choices, format_func=lambda v: f"{v}분 비우기" if v else "안 비움", key=f"opt_{meal}")
     with st.expander("🔧 세부 조건"):
         st.slider("패기 허용 (분)", 0, 20, key="opt_slack", help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 빡센 테마에는 적용하지 않습니다.")
         st.checkbox("🏠 같은 매장 테마를 이어서 배치", key="opt_same_store")
@@ -868,7 +860,7 @@ def run_schedule() -> None:
     resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
     base = dict(
         slack_min=ss.opt_slack, mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
-        lunch_minutes=ss.opt_lunch, dinner_minutes=ss.opt_dinner, prefer_same_store=ss.opt_same_store,
+        prefer_same_store=ss.opt_same_store,
     )
     variants: list[tuple[dict, str]] = [({}, "")]
     if ss.trip["style"] == "relaxed":
@@ -931,7 +923,7 @@ def show_result() -> None:
             st.markdown(f"- **{inf['name']}**: {inf['reason']}")
         for w in result.get("warnings") or []:
             st.warning(w)
-        st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 1단계에서 시간을 넓히거나 하루 늘리기\n- 식사 시간 비우기를 끄기")
+        st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 1단계에서 시간을 넓히거나 하루 늘리기")
         return
     plans = result["plans"]
     st.subheader(f"🏆 추천 플랜 {len(plans)}개")

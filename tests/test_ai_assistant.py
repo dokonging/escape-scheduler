@@ -30,7 +30,7 @@ def ctx(trip=(D1, D2), cart=None, **day):
     return {
         "today": date(2026, 12, 30),
         "trip": [{"date": d, "start": None, "end": None, **day} for d in trip] or None,
-        "options": {"players": 2, "mode": "transit", "slack_min": 0, "prefer_same_store": True, "max_plans": 3, "lunch_minutes": 0, "dinner_minutes": 0},
+        "options": {"players": 2, "mode": "transit", "slack_min": 0, "prefer_same_store": True, "max_plans": 3},
         "style": "tight",
         "cart": cart or {},
         "catalog": CATALOG,
@@ -43,11 +43,11 @@ def reply(**fields):
 
 # --------------------------------------------------------------------------- 해석과 검사
 def test_normal_request():
-    raw = {"days": [{"date": D1, "earliest": "13:00"}], "every_day": {"dinner_minutes": 60}, "mode": "taxi", "selected_theme_ids": ["c"], "pinned_dates": [{"theme_id": "c", "date": D1}]}
-    d, problem = pr.parse_request("21일 오후 1시부터, 저녁은 한 시간 먹고 택시로. 잉카는 21일", ctx(), KEY, generate=reply(**raw))
+    raw = {"days": [{"date": D1, "earliest": "13:00"}], "mode": "taxi", "selected_theme_ids": ["c"], "pinned_dates": [{"theme_id": "c", "date": D1}]}
+    d, problem = pr.parse_request("21일 오후 1시부터 택시로. 잉카는 21일", ctx(), KEY, generate=reply(**raw))
     assert problem is None and d["source"] == "ai"
     assert d["days"] == {D1: {"earliest": 780}}
-    assert d["options"] == {"dinner_minutes": 60, "mode": "taxi"} and d["add"] == ["c"] and d["pins"] == {"c": D1}
+    assert d["options"] == {"mode": "taxi"} and d["add"] == ["c"] and d["pins"] == {"c": D1}
     assert not (d["questions"] or d["rejected"] or d["unsupported"] or d["trip_dates"])
 
 
@@ -105,16 +105,16 @@ def test_no_trip_yet():
 
 
 def test_out_of_range_values_and_wrong_types():
-    raw = {"players": 99, "slack_min": 21, "max_plans": True, "mode": "rocket", "prefer_same_store": "yes", "style": "??", "every_day": {"lunch_minutes": 500, "dinner_minutes": False}, "days": "x", "pinned_dates": [3], "selected_theme_ids": "a", "missing_info": {"x": 1}}
+    raw = {"players": 99, "slack_min": 21, "max_plans": True, "mode": "rocket", "prefer_same_store": "yes", "style": "??", "days": "x", "pinned_dates": [3], "selected_theme_ids": "a", "missing_info": {"x": 1}}
     d = pr.validate(raw, ctx())
-    assert not pr.has_changes(d) and not d["questions"] and len(d["rejected"]) == 6
+    assert not pr.has_changes(d) and not d["questions"] and len(d["rejected"]) == 4
 
 
-def test_meal_on_one_day_only_is_asked_not_guessed():
-    d = pr.validate({"days": [{"date": D1, "dinner_minutes": 60}]}, ctx())
-    assert not pr.has_changes(d) and "모든 날에" in d["questions"][0]
-    d = pr.validate({"days": [{"date": D1, "dinner_minutes": 60}]}, ctx(trip=(D1,)))   # 당일치기는 그대로 적용
-    assert d["options"] == {"dinner_minutes": 60} and not d["questions"]
+def test_meals_are_not_guessed_as_hours():
+    d = pr.validate({"unsupported_requests": ["저녁 한 시간 비우기"], "mode": "taxi"}, ctx())
+    assert d["options"] == {"mode": "taxi"} and d["days"] == {} and pr.MEAL_NOTE in d["unsupported"]
+    d, _ = pr.parse_request("잉카 하고 저녁 먹을래", ctx(), "")
+    assert d["add"] == ["c"] and d["unsupported"] == [pr.MEAL_NOTE]
 
 
 def test_moving_dates_keeps_hours_by_day_order():
@@ -200,7 +200,7 @@ def test_confirm_then_calculate(monkeypatch):
 
     def fake(prompt, system, schema, key, model=None):
         calls.append(prompt)
-        return {"trip_dates": [D1, D2], "days": [{"date": D1, "earliest": "13:00"}], "every_day": {"dinner_minutes": 60}, "mode": "taxi", "players": 3, "selected_theme_ids": ["seoul_gyeongyeon", "earth_inca"], "pinned_dates": [{"theme_id": "earth_inca", "date": D2}, {"theme_id": "seoul_gyeongyeon", "date": D1}]}
+        return {"trip_dates": [D1, D2], "days": [{"date": D1, "earliest": "13:00"}], "mode": "taxi", "players": 3, "selected_theme_ids": ["seoul_gyeongyeon", "earth_inca"], "pinned_dates": [{"theme_id": "earth_inca", "date": D2}, {"theme_id": "seoul_gyeongyeon", "date": D1}]}
 
     monkeypatch.setattr(client, "generate_json", fake)
     at = AppTest.from_file(APP, default_timeout=60)
@@ -218,14 +218,13 @@ def test_confirm_then_calculate(monkeypatch):
     plan = at.session_state["result"]["plans"][0]
     assert plan["_violations"] == [] and [b["name"] for b in plan["days"][1]["themes"]] == ["잉카"]
     assert plan["days"][0]["themes"][0]["start_min"] >= 13 * 60
-    assert all(any(b["kind"] == "meal" for b in d["blocks"]) for d in plan["days"])
     assert len(calls) == 1
     # 날짜 수정 화면에 다녀와도 조건이 남는다
     at.button(key="trip_edit").click()
     run(at)
     at.button(key="trip_next").click()
     run(at)
-    assert at.session_state["opt_mode"] == "taxi" and at.session_state["opt_dinner"] == 60
+    assert at.session_state["opt_mode"] == "taxi" and at.session_state["opt_players"] == 3
 
 
 def test_question_only_has_no_confirm_and_markdown_is_escaped(monkeypatch):
