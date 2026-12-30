@@ -33,11 +33,8 @@ def test_rename_move_and_delete():
     assert {k: v["region"] for k, v in changes.items()} == {"a": "기타", "b": "기타"} and "기타" in tree and "대구" not in tree
 
 
-def test_bundle_keeps_city_name():
-    moved = regions.bundle(regions.keys(TREE, STORES), ["대구"], "경상", True)
-    tree, changes, lost = regions.regroup(STORES, moved)
-    assert tree == {"경상": ["대구 동성로", "대구 동구", "대구"], "서울": ["홍대"], "인천": []} and not lost
-    assert changes["b"] == {"region": "경상", "area": "대구"}
+def test_city_is_found_under_a_wider_class():
+    tree = {"경상": ["대구 동성로"], "서울": ["홍대"]}
     assert regions.covered(tree, "대구") == "경상" and regions.covered(tree, "부산") is None
     assert regions.map_query("경상", "대구 동성로") == "대구 동성로" and regions.map_query("서울", "홍대") == "서울 홍대"
 

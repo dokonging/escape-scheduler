@@ -62,19 +62,6 @@ def regroup(stores: Sequence[Mapping[str, Any]], moved: Mapping[Key, Key], added
     return tree, changes, lost
 
 
-def bundle(items: Sequence[Key], chosen: Sequence[str], name: str, keep_name: bool) -> dict[Key, Key]:
-    """여러 큰 분류를 하나로 묶는다. 대구 > 동성로 → 경상 > 대구 동성로 (keep_name 이면 원래 이름을 앞에 붙인다)"""
-    out: dict[Key, Key] = {}
-    for region, area in items:
-        if region not in chosen or region == name:
-            out[(region, area)] = (region, area)
-        elif keep_name:
-            out[(region, area)] = (name, clean(area if area.startswith(region) else f"{region} {area}"))
-        else:
-            out[(region, area)] = (name, area)
-    return out
-
-
 def map_query(region: str, area: str | None) -> str:
     """지도에서 찾을 말. '경상' 같은 넓은 이름은 뺀다."""
     if area and region in BROAD:

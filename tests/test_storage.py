@@ -262,6 +262,10 @@ def test_supabase_settings_keep_each_other():
     data = st.dataset()
     assert db["settings"]["stores"]["plus_escape"]["name"] == "플러스" and data["regions"] == {"인천": ["부평"]} and db["settings"]["areas"]
     assert any(x["id"] == "store_new" for x in data["stores"])
+    with pytest.raises(storage.StorageError):
+        st.remove_store("plus_escape")   # 테마가 있는 매장
+    st.remove_store("store_new")
+    assert "store_new" not in db["settings"]["added"] and not any(x["id"] == "store_new" for x in st.dataset()["stores"])
     st.save_layout({"경상": ["대구"]}, {"plus_escape": {"region": "경상", "area": "대구"}})
     moved = next(x for x in st.dataset()["stores"] if x["id"] == "plus_escape")
     assert (moved["region"], moved["area"], moved["name"]) == ("경상", "대구", "플러스") and st.dataset()["regions"] == {"경상": ["대구"]}

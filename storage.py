@@ -165,7 +165,7 @@ def with_areas(stores: list[dict[str, Any]], areas: Mapping[str, Any]) -> list[d
     return [{**s, "area": areas[s["id"]] or None} if s.get("id") in areas else s for s in stores]
 
 
-# kakao_id·kakao_url 은 카카오가 저장을 허용한 값이다(장소 ID 와 카카오맵 링크). 검색 결과의 이름·주소·좌표는 저장하지 않는다
+# kakao_id·kakao_url 은 카카오가 저장을 허용한 값이다(장소 ID 와 카카오맵 링크). 검색 결과의 주소·좌표·전화번호는 저장하지 않는다
 STORE_FIELDS = ("name", "address", "booking_url", "region", "kakao_id", "kakao_url")
 
 
@@ -243,6 +243,10 @@ class BaseStorage:
 
     def add_store(self, store: Mapping[str, Any]) -> None:  # pragma: no cover
         """테마가 아직 없는 매장도 목록에 등록한다."""
+        raise NotImplementedError
+
+    def remove_store(self, store_id: str) -> None:  # pragma: no cover
+        """운영진이 등록한 매장을 목록에서 뺀다. 테마가 있으면 거절한다."""
         raise NotImplementedError
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:  # pragma: no cover
@@ -359,6 +363,13 @@ class LocalStorage(BaseStorage):
             if not any(s.get("id") == store["id"] for s in stores):
                 stores.append(copy.deepcopy(dict(store)))
                 self._write_json(self.themes_path, self._dataset)
+
+    def remove_store(self, store_id: str) -> None:
+        if any(t.get("store_id") == store_id for t in self.dataset()["themes"]):
+            raise StorageError("테마가 있는 매장은 삭제할 수 없습니다. 테마를 숨겨 주세요.")
+        with self._lock:
+            self._dataset["stores"] = [x for x in self._dataset.get("stores") or [] if x.get("id") != store_id]
+            self._write_json(self.themes_path, self._dataset)
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
         with self._lock:
@@ -631,6 +642,11 @@ class SupabaseStorage(BaseStorage):
 
     def add_store(self, store: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(added={store["id"]: dict(store), **p["added"]}))
+
+    def remove_store(self, store_id: str) -> None:
+        if any(t.get("store_id") == store_id for t in self.dataset()["themes"]):
+            raise StorageError("테마가 있는 매장은 삭제할 수 없습니다. 테마를 숨겨 주세요.")
+        self._save_settings(lambda p: p.update({k: {i: v for i, v in p[k].items() if i != store_id} for k in ("added", "stores", "areas")}))
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
         if not self.can_review or self.fallback_reason:   # 목록에 쓰려면 service key 가 필요하다

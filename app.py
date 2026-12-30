@@ -1874,6 +1874,8 @@ def catalog_detail(store: dict, themes: list[dict]) -> None:
     if themes:
         catalog_theme_form(store, themes)
     else:
+        if sid.startswith("store_") and st.button("🗑️ 이 매장 삭제", key=f"cat_remove_{sid}", type="tertiary", help="잘못 등록한 매장을 목록에서 뺍니다. 테마가 없는 매장만 지울 수 있습니다."):
+            save_or_warn(lambda: store_obj.remove_store(sid), f"{store['name']}을(를) 삭제했습니다.")
         st.info("아직 테마가 없습니다." + ("" if timetable.is_live(store) else " 테마 추가하기 화면에서 이 매장을 열어 시간표를 입력하고 운영진에게 보낸 뒤 승인하면 들어옵니다."))
 
 
@@ -1885,15 +1887,41 @@ def read_site(url: str) -> tuple[dict | None, str | None]:
         return None, str(exc)
 
 
+def search_site(name: str, where: str) -> tuple[str | None, tuple[str, str]]:
+    """AI 검색으로 공식 사이트를 찾는다. (주소, 보여 줄 안내)"""
+    if not name.strip():
+        return None, ("warning", "매장 이름을 먼저 적어 주세요.")
+    ai = ai_key()
+    try:
+        hit = llm.find_store_url(f"{name.strip()} {where}".strip(), ai) if ai else None
+    except llm.LLMError as exc:
+        return None, ("warning", str(exc))
+    if not hit:
+        return None, ("warning", "공식 사이트를 찾지 못했습니다. 직접 찾아 넣어 주세요.")
+    return hit, ("success", f"🌐 {plain(hit)} 을(를) 찾았습니다. 맞는 매장인지 열어 보고 저장해 주세요.")
+
+
 def catalog_store_form(store: dict) -> None:
     sid = store["id"]
+    note = f"cs_note_{sid}"
+    ss.setdefault(f"cs_url_{sid}", store.get("booking_url") or "")
+
+    def find_site() -> None:
+        hit, ss[note] = search_site(str(store.get("name") or ""), str(store.get("area") or store.get("region") or ""))
+        if hit:
+            ss[f"cs_url_{sid}"] = hit
+
     show_html(f'<div class="es-sub">{map_link(store)} {booking_link(store.get("booking_url"))}</div>')
+    if not store.get("booking_url") and has_ai_key():
+        st.button("🌐 공식 사이트 찾기 (AI 검색)", key=f"cs_find_{sid}", on_click=find_site)
+    if ss.get(note):
+        getattr(st, ss[note][0])(ss[note][1])
     with st.form(f"catalog_store_{sid}", border=False):
         name = st.text_input("매장 이름", value=store.get("name") or "", key=f"cs_name_{sid}", max_chars=60)
         options = class_options()
         place = st.selectbox("분류", options, index=options.index(region_tools.key_of(store)), format_func=region_tools.label, key=f"cs_class_{sid}", help="목록은 🗺️ 지역 탭에서 고칠 수 있습니다.")
         address = st.text_input("주소", value=store.get("address") or "", key=f"cs_address_{sid}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
-        url = st.text_input("공식 사이트 · 예약 페이지", value=store.get("booking_url") or "", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 주소에 지점 번호(?branch=3)까지 넣어 주세요.")
+        url = st.text_input("공식 사이트 · 예약 페이지", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 주소에 지점 번호(?branch=3)까지 넣어 주세요.")
         saved = st.form_submit_button("💾 매장 정보 저장")
     if not saved:
         return
@@ -1914,6 +1942,7 @@ def catalog_store_form(store: dict) -> None:
             info["sync"] = {"kind": "none"}
 
     def save() -> None:
+        ss[note] = None
         store_obj.save_store_info(sid, info)
         if place != region_tools.key_of(store):
             store_obj.save_layout(region_map, {sid: {"region": place[0], "area": place[1]}})
@@ -1922,27 +1951,18 @@ def catalog_store_form(store: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 매장 등록 칸: 지역 탭(카카오맵 검색)과 제보 탭에서 함께 쓴다
+# 매장 등록 칸: 제보 탭에서 쓴다
 # ---------------------------------------------------------------------------
-def register_panel(key: str, name: str = "", region: str | None = None, area: str | None = None, url: str = "", address: str = "", place: dict | None = None) -> dict | None:
+def register_panel(key: str, name: str = "", region: str | None = None, area: str | None = None, url: str = "", address: str = "") -> dict | None:
     """운영진이 확인한 값으로 매장을 등록한다. 등록했으면 매장을, 아니면 None 을 돌려준다."""
     ss.setdefault(f"rp_url_{key}", url)
     note = f"rp_note_{key}"
 
     def find_site() -> None:
-        typed = str(ss.get(f"rp_name_{key}") or "").strip()
-        if not typed:
-            ss[note] = ("warning", "매장 이름을 먼저 적어 주세요.")
-            return
-        ai = ai_key()
-        try:
-            hit = llm.find_store_url(f"{typed} {ss.get(f'rp_area_{key}') or ss.get(f'rp_region_{key}') or ''}".strip(), ai) if ai else None
-        except llm.LLMError as exc:
-            ss[note] = ("warning", str(exc))
-            return
+        where = ss.get(f"rp_area_{key}") or ss.get(f"rp_region_{key}") or ""
+        hit, ss[note] = search_site(str(ss.get(f"rp_name_{key}") or ""), where)
         if hit:
             ss[f"rp_url_{key}"] = hit
-        ss[note] = ("success", "🌐 사이트를 찾았습니다. 링크를 열어 맞는 매장인지 확인해 주세요.") if hit else ("warning", "공식 사이트를 찾지 못했습니다. 직접 찾아 넣어 주세요.")
 
     typed_name = st.text_input("매장 이름", value=name, key=f"rp_name_{key}", max_chars=60)
     picked = st.selectbox("지역", region_options, index=region_options.index(region) if region in region_options else None, placeholder="지역을 골라 주세요", key=f"rp_region_{key}")
@@ -1954,7 +1974,7 @@ def register_panel(key: str, name: str = "", region: str | None = None, area: st
             st.button("🌐 공식 사이트 찾기 (AI 검색)", key=f"rp_find_{key}", on_click=find_site)
         if re.match(r"https?://", typed_url):
             show_html(booking_link(typed_url, "사이트 열어 보기"))
-    typed_address = st.text_input("주소 (선택)", value=address, key=f"rp_address_{key}", max_chars=100, help="공식 사이트에서 확인한 주소를 적어 주세요. 카카오맵과 연결된 매장은 비워 두어도 이동시간을 계산합니다." if place else "이동시간을 계산할 때 씁니다.")
+    typed_address = st.text_input("주소 (선택)", value=address, key=f"rp_address_{key}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
     found = ss.get(f"rp_found_{key}")
     branch = None
     if found and found["asked"] == typed_url:
@@ -1984,7 +2004,6 @@ def register_panel(key: str, name: str = "", region: str | None = None, area: st
         "id": "store_" + hashlib.sha256(seed.encode()).hexdigest()[:10],
         "name": typed_name.strip(), "region": picked, "area": picked_area or None, "district": None, "address": typed_address.strip() or None, "lat": None, "lng": None,
         "booking_url": f"{sync['base']}/reservation?branch={sync['branch']}" if sync else typed_url or None, "sync": sync,
-        "kakao_id": (place or {}).get("id"), "kakao_url": (place or {}).get("place_url"),
     }
     same = next((x for x in dataset.get("stores", []) if x["id"] == store["id"] or (sync and (x.get("sync") or {}).get("base") == sync["base"] and str((x.get("sync") or {}).get("branch")) == sync["branch"])), None)
     if same and same["id"] not in ss.temp_stores:
@@ -2167,18 +2186,6 @@ def edit_classes() -> None:
         if st.button("💾 분류 저장", type="primary", width="stretch", key="class_save"):
             save_classes(tree, changes, "분류를 저장했습니다.")
 
-    with st.form("class_bundle", border=True):
-        st.markdown("**🧩 여러 분류를 하나로 묶기** · 예: 대구와 부산을 경상으로")
-        chosen = st.multiselect("묶을 큰 분류", list(region_map), key="bundle_from", placeholder="골라 주세요")
-        name = region_tools.clean(st.text_input("새 큰 분류 이름", key="bundle_name", max_chars=20, placeholder="예: 경상"))
-        keep = st.checkbox("세부 지역 앞에 원래 이름 붙이기 (동성로 → 대구 동성로)", value=True, key="bundle_keep")
-        if st.form_submit_button("🧩 묶고 저장"):
-            if not chosen or not name:
-                st.warning("묶을 분류를 고르고 새 이름을 적어 주세요.")
-            else:
-                tree, changes, _ = region_tools.regroup(stores, region_tools.bundle(items, chosen, name, keep))
-                save_classes(tree, changes, f"{', '.join(chosen)}을(를) {name}(으)로 묶었습니다.")
-
 
 def edit_store_classes() -> None:
     themes: dict[str, int] = {}
@@ -2226,7 +2233,7 @@ def place_search(region: str, areas: list[str]) -> None:
     places = ss.get("places")
     if not places or places["region"] != region:
         return
-    st.caption("카카오맵은 주소와 전화번호를 알려 주지만 공식 사이트 주소는 주지 않습니다. 또 검색 결과의 이름과 주소는 저장할 수 없어서(장소 번호와 링크만 가능) 등록할 때 이름을 직접 적어야 합니다.")
+    st.caption("등록을 누르면 이 이름으로 바로 등록됩니다. 공식 사이트, 시간표, 가격은 나중에 🏠 매장·테마에서 채우세요. 주소는 카카오 정책 때문에 저장하지 않고, 이동시간을 계산할 때마다 카카오맵에서 찾습니다.")
     by_id = {str(x["kakao_id"]): x for x in dataset.get("stores", []) if x.get("kakao_id")}
     by_name = {timetable._norm(x["name"]): x for x in dataset.get("stores", [])}
     hits = places["hits"]
@@ -2241,15 +2248,19 @@ def place_search(region: str, areas: list[str]) -> None:
             if named:
                 if st.button("🔗 등록된 매장과 연결", key=f"place_link_{h['id']}", help="연결하면 주소 없이도 카카오맵으로 이동시간을 계산합니다."):
                     save_or_warn(lambda h=h, x=named: store_obj.save_store_info(x["id"], {"kakao_id": h["id"], "kakao_url": h["place_url"]}), f"{named['name']}을(를) 카카오맵과 연결했습니다.")
-            elif ss.get("place_open") != h["id"]:
-                if st.button("➕ 이 매장 등록하기", key=f"place_add_{h['id']}"):
-                    ss.place_open = h["id"]
-                    st.rerun()
-            else:
-                store = register_panel(f"k{h['id']}", region=region, area=places["area"], place=h)
-                if store:
-                    ss.flash, ss.place_open, ss.result = f"{store['name']}을(를) 등록했습니다.", None, None
-                    st.rerun()
+            elif st.button("➕ 등록하기", key=f"place_add_{h['id']}"):
+                save_or_warn(lambda h=h: add_place(h, region, places["area"]), f"{h['name']}을(를) 등록했습니다. 자세한 내용은 매장·테마에서 고칠 수 있습니다.")
+
+
+def add_place(hit: dict, region: str, area: str | None) -> None:
+    """카카오맵에서 고른 매장을 이름만으로 등록한다. 주소·좌표·전화번호는 저장하지 않는다."""
+    store = {
+        "id": "store_" + hashlib.sha256(f"kakao|{hit['id']}".encode()).hexdigest()[:10],
+        "name": str(hit["name"])[:60], "region": region, "area": area, "district": None, "address": None, "lat": None, "lng": None,
+        "booking_url": None, "sync": None, "kakao_id": hit["id"], "kakao_url": hit["place_url"],
+    }
+    store_obj.add_store(store)
+    ss.catalog_open = store["id"]   # 매장·테마 탭에서 바로 고칠 수 있게 펼쳐 둔다
 
 
 def admin_data() -> None:

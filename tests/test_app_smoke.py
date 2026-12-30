@@ -410,14 +410,16 @@ def test_admin_edits_classes_in_a_table(data_dir: Path, tables: dict):
     assert next(x for x in data["stores"] if x["id"] == "seoul_escape_seomyeon")["region"] == "기타"
 
 
-def test_admin_bundles_daegu_under_gyeongsang(data_dir: Path, tables: dict):
+def test_admin_moves_daegu_under_gyeongsang(data_dir: Path, tables: dict):
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
     admin(run(at))
-    at.multiselect(key="bundle_from").set_value(["대구", "부산"])
-    at.text_input(key="bundle_name").set_value("경상")
-    next(b for b in at.button if "묶고 저장" in b.label).click()
+    assert not any("묶" in b.label for b in at.button)
+    tables["class_table"] = lambda rows: [{**r, "큰 분류": "경상", "세부 지역": f"{r['큰 분류']} {r['세부 지역']}"} if r["큰 분류"] in ("대구", "부산") else r for r in rows]
     run(at)
+    at.button(key="class_save").click()
+    run(at)
+    tables.clear()
     data = storage.LocalStorage(data_dir).dataset()
     assert set(data["regions"]) == {"경상", "서울"} and set(data["regions"]["경상"]) == {"대구 동구", "대구 동성로", "부산 서면"}
     # 매장 하나를 표에서 다른 분류로
@@ -662,17 +664,23 @@ def test_admin_registers_region_and_store_from_kakao(data_dir: Path, monkeypatch
     at.button(key="place_find").click()
     run(at)
     assert asked == ["인천 부평"] and has_button(at, "place_link_78")     # 이름이 같은 매장은 새로 등록하지 않고 연결한다
-    at.button(key="place_add_77").click()
-    run(at)
-    assert at.text_input(key="rp_name_k77").value == "" and at.selectbox(key="rp_area_k77").value == "부평"   # 카카오 이름을 미리 채우지 않는다
-    at.text_input(key="rp_name_k77").set_value("비밀의방 인천")
-    run(at)
-    at.button(key="rp_save_k77").click()
+    at.button(key="place_add_77").click()     # 한 번 누르면 검색된 이름으로 바로 등록된다
     run(at)
     raw = (data_dir / "themes.json").read_text(encoding="utf-8")
     store = next(x for x in json.loads(raw)["stores"] if x.get("kakao_id") == "77")
-    assert (store["name"], store["region"], store["area"], store["address"], store["lat"]) == ("비밀의방 인천", "인천", "부평", None, None)
-    assert "부평구 1" not in raw and has_button(at, f"cat_{store['id']}") and not has_button(at, "place_add_77")   # 검색 결과의 주소는 남지 않는다
+    assert (store["name"], store["region"], store["area"], store["address"], store["lat"]) == ("비밀의 방 인천점", "인천", "부평", None, None)
+    assert "부평구 1" not in raw and not has_button(at, "place_add_77")   # 주소와 좌표는 남기지 않는다
+    # 매장·테마 탭에 펼쳐져 있어 나중에 고칠 수 있다
+    sid = store["id"]
+    at.text_input(key=f"cs_name_{sid}").set_value("비밀의방 인천")
+    at.text_input(key=f"cs_address_{sid}").set_value("인천 어딘가 5")
+    next(b for b in at.button if "매장 정보 저장" in b.label).click()
+    run(at)
+    fixed = next(x for x in storage.LocalStorage(data_dir).dataset()["stores"] if x["id"] == sid)
+    assert fixed["name"] == "비밀의방 인천" and fixed["address"] == "인천 어딘가 5" and fixed["kakao_id"] == "77"
+    at.button(key=f"cat_remove_{sid}").click()   # 잘못 등록했으면 지운다
+    run(at)
+    assert not any(x["id"] == sid for x in storage.LocalStorage(data_dir).dataset()["stores"]) and has_button(at, "place_add_77")
     at.button(key="place_link_78").click()
     run(at)
     assert json.loads((data_dir / "store_info.json").read_text(encoding="utf-8"))["plus_escape"]["kakao_id"] == "78"
