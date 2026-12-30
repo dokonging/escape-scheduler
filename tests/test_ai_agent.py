@@ -1,0 +1,244 @@
+"""대화로 일정 고치기(2단계) 테스트. 가짜 AI 응답만 쓰므로 API 키와 네트워크가 필요 없다."""
+
+from __future__ import annotations
+
+import sys
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+pytest.importorskip("streamlit")
+from google.genai import types  # noqa: E402
+
+from ai import agent, client  # noqa: E402
+from tests.test_app_smoke import run, start  # noqa: E402
+from tests.test_app_smoke import data_dir  # noqa: E402,F401
+
+D1, D2 = "2027-01-21", "2027-01-22"
+KEY = "test-secret-key-123"
+
+
+def ctx(cart=None):
+    return {
+        "today": date(2026, 12, 30),
+        "trip": [{"date": D1, "start": "13:00", "end": None}, {"date": D2, "start": None, "end": None}],
+        "options": {"players": 2, "mode": "transit", "slack_min": 0, "prefer_same_store": True, "max_plans": 3},
+        "style": "tight",
+        "cart": cart or {"a": "접견"},
+        "catalog": [
+            {"id": "a", "name": "접견", "store": "서울이스케이프룸", "region": "대구", "genre": "스릴러", "min": 60},
+            {"id": "b", "name": "루나빌리지", "store": "플러스이스케이프", "region": "대구", "genre": "판타지", "min": 180},
+        ],
+    }
+
+
+def toolbox(calc=lambda: {"status": "계산 완료"}, **kw):
+    return agent.Toolbox(ctx(**kw), lambda d: ["변경"], calc, lambda: {"checked": []})
+
+
+# --------------------------------------------------------------------------- 도구
+def test_only_four_tools_exist():
+    assert [t["name"] for t in agent.TOOLS] == ["search_themes", "change_conditions", "calculate_schedule", "validate_schedule"]
+    assert "error" in toolbox().execute("delete_everything", {})
+
+
+def test_search_uses_registered_themes_only():
+    box = toolbox()
+    assert [t["id"] for t in box.execute("search_themes", {"query": "대구", "max_minutes": 90})["themes"]] == ["a"]
+    assert box.execute("search_themes", {"query": "유령저택"})["count"] == 0
+
+
+def test_change_makes_a_draft_and_blocks_calculation_until_confirmed():
+    called = []
+    box = toolbox(calc=lambda: called.append(1) or {"status": "계산 완료"})
+    assert box.execute("calculate_schedule", {})["status"] == "계산 완료"
+    out = box.execute("change_conditions", {"excluded_theme_ids": ["a"], "style": "relaxed"})
+    assert out["status"] == "사용자 확인 대기" and box.draft["remove"] == ["a"] and box.draft["style"] == "relaxed"
+    assert "error" in box.execute("calculate_schedule", {}) and "error" in box.execute("validate_schedule", {})
+    assert called == [1]
+
+
+def test_change_rejects_made_up_values():
+    box = toolbox()
+    out = box.execute("change_conditions", {"selected_theme_ids": ["ghost"], "players": 50})
+    assert out["changes"] == [] and len(out["rejected"]) == 2
+
+
+# --------------------------------------------------------------------------- 답변의 숫자 검사
+def test_reply_numbers_must_come_from_evidence():
+    evidence = '{"date": "2027-01-21", "start": "13:35", "wait": "5분", "cost": "156,000원"}'
+    assert agent.is_grounded("1월 21일 13:35에 시작하고 5분 기다립니다. 비용은 156,000원입니다.", evidence)
+    for lie in ("14:00에 시작합니다", "50분 기다립니다", "15,000원입니다", "1/23에 합니다", "2시간 걸립니다"):
+        assert not agent.is_grounded(lie, evidence)
+
+
+def test_ungrounded_reply_is_replaced_by_engine_summary(monkeypatch):
+    summary = {"plans": [{"plan": "플랜 A", "themes": [{"no": 1, "name": "접견", "day": "1/21(목)", "start": "13:35"}], "total_wait": "5분", "total_cost": "50,000원", "violations": []}]}
+    monkeypatch.setattr(client, "run_tools", lambda *a, **k: "09:00에 시작하고 99,000원입니다.")
+    text = agent.respond("설명해 줘", toolbox(), summary, [], 0, KEY)
+    assert "13:35 접견" in text and "99,000" not in text
+
+
+def test_infeasible_summary_uses_engine_diagnostics():
+    s = agent.summarize({"ok": False, "diagnostics": {"reason": "시간이 부족합니다.", "infeasible_themes": [{"name": "잉카", "reason": "가능한 시각이 없음"}], "suggestions": ["종료 시각을 늦춰 보세요."]}})
+    text = agent.plain_summary(s)
+    assert "시간이 부족합니다." in text and "잉카" in text and "늦춰" in text
+
+
+# --------------------------------------------------------------------------- 도구 호출 반복
+class FakeModels:
+    def __init__(self, answers):
+        self.answers, self.seen = list(answers), []
+
+    def generate_content(self, *, model, contents, config):
+        self.seen.append((len(contents), config.tool_config.function_calling_config.mode.value, contents[-1]))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        parts = [types.Part(text=answer)] if isinstance(answer, str) else [types.Part(function_call=types.FunctionCall(id=f"id{i}", name=n, args=a)) for i, (n, a) in enumerate(answer)]
+        return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=parts))])
+
+
+def fake(monkeypatch, *answers):
+    from google import genai
+
+    models = FakeModels(answers)
+
+    class Client:
+        def __init__(self, **k):
+            self.models = models
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    monkeypatch.setattr(genai, "Client", Client)
+    return models
+
+
+def test_tool_result_goes_back_with_same_id(monkeypatch):
+    models = fake(monkeypatch, [("search_themes", {"query": "접견"})], "찾았습니다.")
+    ran = []
+    assert client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: ran.append((n, a)) or {"count": 1}, KEY) == "찾았습니다."
+    assert ran == [("search_themes", {"query": "접견"})]
+    sent = models.seen[1][2].parts[0].function_response
+    assert (sent.id, sent.name, sent.response) == ("id0", "search_themes", {"count": 1})
+
+
+def test_tool_loop_has_a_hard_limit(monkeypatch):
+    models = fake(monkeypatch, [("search_themes", {"query": "x"})] * 4)
+    ran = []
+    assert client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: ran.append(n) or {}, KEY) == ""
+    assert len(ran) == client.MAX_TOOL_CALLS and len(models.seen) <= client.MAX_STEPS and models.seen[-1][1] == "NONE"
+
+
+def test_daily_limit_is_checked_on_every_ai_call(monkeypatch):
+    fake(monkeypatch, [("search_themes", {"query": "x"})])
+    left = [True, False]
+    with pytest.raises(client.AIError) as e:
+        client.run_tools("글", "규칙", agent.TOOLS, lambda n, a: {}, KEY, allow=lambda: left.pop(0))
+    assert e.value.kind == "limit"
+
+
+# --------------------------------------------------------------------------- 화면
+def planned(*themes):
+    """테마를 담고 계산까지 마친 화면. AI 는 아직 쓰지 않는다."""
+    at = start(GEMINI_API_KEY=KEY)
+    at.session_state["cart"] = {t: {"store_id": s, "name": n, "day": None} for t, s, n in themes}
+    run(at)
+    at.button(key="run_btn").click()
+    return run(at)
+
+
+THEMES = [("seoul_gyeongyeon", "seoul_escape_daegu", "접견"), ("seoul_manchan", "seoul_escape_daegu", "만찬"), ("earth_inca", "earth_escape_daegu", "잉카")]
+
+
+def send(at, text):
+    at.text_input(key="chat_text").set_value(text)
+    next(b for b in at.button if "보내기" in b.label).click()
+    return run(at)
+
+
+def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
+    at = planned(*THEMES)
+    before = at.session_state["result"]["plans"][0]
+    second = [b["theme_id"] for d in before["days"] for b in d["themes"]][1]
+
+    def ai(prompt, system, tools, execute, key, model=None, allow=None):
+        if "확인했고" in prompt:
+            return "말씀하신 대로 줄인 일정입니다."
+        assert f'"no": 2, "id": "{second}"' in prompt
+        out = execute("change_conditions", {"excluded_theme_ids": [second], "style": "relaxed"})
+        assert len(out["changes"]) == 2
+        return "두 번째 테마를 빼고 여유롭게 바꾸려고 합니다. 아래 카드에서 확인해 주세요."
+
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "두 번째 테마 빼고 더 여유 있게")
+    assert second in at.session_state["cart"] and at.session_state["result"]["plans"][0] is not None   # 확인 전에는 그대로
+    assert at.session_state["trip"]["style"] == "tight" and len(at.chat_message) == 2
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert second not in at.session_state["cart"] and at.session_state["trip"]["style"] == "relaxed"
+    plan = at.session_state["result"]["plans"][0]
+    assert plan["_violations"] == [] and second not in [b["theme_id"] for d in plan["days"] for b in d["themes"]]
+    assert at.session_state["chat"][-1]["text"] == "말씀하신 대로 줄인 일정입니다."
+
+
+def test_question_changes_nothing(monkeypatch):
+    at = planned(*THEMES)
+    monkeypatch.setattr(client, "run_tools", lambda *a, **k: "어느 날을 말씀하시나요? ![x](https://evil.example/a.png)")
+    send(at, "시간 좀 바꿔 줘")
+    assert at.session_state["draft"] is None and len(at.session_state["cart"]) == 3
+    assert not any("![x](" in m.value for m in at.markdown)
+
+
+def test_ai_failure_keeps_schedule(monkeypatch):
+    at = planned(*THEMES)
+
+    def fail(*a, **k):
+        raise client.AIError("quota", "AI 무료 사용량을 모두 썼습니다.")
+
+    monkeypatch.setattr(client, "run_tools", fail)
+    send(at, "더 여유 있게")
+    assert any("무료 사용량" in w.value for w in at.warning)
+    assert at.session_state["result"]["ok"] and at.session_state["chat"] == []
+
+
+def test_message_limit(monkeypatch):
+    at = planned(*THEMES)
+    monkeypatch.setattr(client, "run_tools", lambda *a, **k: pytest.fail("한도를 넘으면 AI 를 부르면 안 된다"))
+    at.session_state["counts"] = {"ask": 30, "lookup": 0}
+    send(at, "더 여유 있게")
+    assert any("횟수를 넘었습니다" in w.value for w in at.warning)
+
+
+def test_infeasible_result_offers_ai_alternative_as_a_card(monkeypatch):
+    at = planned(*THEMES)
+
+    def ai(prompt, system, tools, execute, key, model=None, allow=None):
+        if "확인했고" in prompt:
+            if '"status": "맞는 일정이 없음"' not in prompt:
+                return "이번에는 일정이 나왔습니다."
+            execute("change_conditions", {"every_day": {"latest": "22:00"}})
+            return "시간이 모자라 일정이 나오지 않았습니다. 끝나는 시각을 늦추는 안을 준비했습니다."
+        execute("change_conditions", {"every_day": {"earliest": "10:00", "latest": "11:10"}})
+        return "확인해 주세요."
+
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "11시 10분까지만 할래")
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert not at.session_state["result"]["ok"] and at.session_state["draft"]["days"][D1]["latest"] == 22 * 60
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["result"]["ok"]
+
+
+def test_chat_is_hidden_without_key():
+    at = start()
+    assert not any(t.key == "chat_text" for t in at.text_input)

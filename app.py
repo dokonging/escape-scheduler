@@ -19,6 +19,7 @@ import engine
 import llm
 import storage as storage_mod
 import timetable
+from ai import agent as ai_agent
 from ai import client as ai_client
 from ai import parse_request as ai_request
 
@@ -29,7 +30,7 @@ MODE_LABELS = {"transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "�
 STYLE_LABELS = {"tight": "🔥 빡센 일정이 좋아요", "relaxed": "🌿 여유로운 일정이 좋아요"}
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
-MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 20, 300
+MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
 OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_slack": 0, "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
 OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "slack_min": "opt_slack", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
@@ -222,6 +223,8 @@ def init_state() -> None:
     ss.setdefault("counts", {"ask": 0, "lookup": 0})
     ss.setdefault("result", None)
     ss.setdefault("admin_ok", False)
+    ss.setdefault("chat", [])          # 일정 고치기 대화 [{"role", "text"}]
+    ss.setdefault("draft_from", "top") # 변경안이 나온 곳: 맨 위 입력창(top) 또는 대화(chat)
     ss.setdefault("draft", None)       # AI 가 만든 변경안. 확인 버튼을 누르기 전에는 아무것도 바꾸지 않는다
     for key, value in OPT_DEFAULTS.items():
         ss.setdefault(key, value)
@@ -493,7 +496,7 @@ def ai_context() -> dict:
 
 
 def ask_ai(text: str) -> None:
-    ss.draft, ss.ask_note = None, None
+    ss.draft, ss.ask_note, ss.draft_from = None, None, "top"
     if ss.counts["ask"] >= MAX_ASKS:
         ss.ask_note = ("warning", "이번 접속에서 쓸 수 있는 요청 횟수를 넘었습니다. 아래에서 직접 골라 주세요.")
         return
@@ -583,7 +586,8 @@ def apply_draft(draft: dict) -> None:
             ss.cart[tid]["day"] = dates.index(d) + 1
     if draft["add"] and not ss.get("region"):
         ss.next_region = info[draft["add"][0]].get("region")
-    ss.result, ss.draft, ss.ask_note = None, None, None
+    ss.result, ss.draft, ss.ask_note, ss.chat_note = None, None, None, None
+    ss.base_plan = 0
 
 
 def list_html(title: str, items: list[str]) -> str:
@@ -598,7 +602,7 @@ def show_draft() -> None:
         if changed:
             show_html(list_html("✏️ 바뀌는 조건", changed))
         if draft["questions"]:
-            st.warning("❓ 확인이 필요해요\n" + "".join(f"\n- {plain(q)}" for q in draft["questions"]) + "\n\n위 글에 답을 덧붙여 다시 보내 주세요.")
+            st.warning("❓ 확인이 필요해요\n" + "".join(f"\n- {plain(q)}" for q in draft["questions"]) + ("\n\n위 글에 답을 덧붙여 다시 보내 주세요." if ss.draft_from == "top" else "\n\n아래 칸에 답을 적어 주세요."))
         if draft["rejected"]:
             st.warning("⚠️ 반영하지 않은 내용\n" + "".join(f"\n- {plain(x)}" for x in draft["rejected"]))
         if draft["unsupported"]:
@@ -617,6 +621,7 @@ def show_draft() -> None:
                 if calculate:
                     with st.spinner("🧩 일정을 맞추는 중입니다"):
                         run_schedule()
+                        explain_result()
                     ss.flash = "조건을 반영하고 일정을 계산했습니다. 아래에서 확인하세요."
                 else:
                     ss.flash = "조건을 반영했습니다." + ("" if ss.cart else " 이제 테마를 골라 주세요.")
@@ -655,8 +660,93 @@ def step_ask() -> None:
     if ss.get("ask_note"):
         level, message = ss.ask_note
         getattr(st, level)(message)
-    if ss.draft:
+    if ss.draft and ss.draft_from == "top":
         show_draft()
+
+
+# ---------------------------------------------------------------------------
+# 대화로 일정 고치기: AI 는 도구 네 가지만 쓰고, 바뀌는 조건은 확인 카드를 거친다
+# ---------------------------------------------------------------------------
+def talk(text: str, history: list[dict]) -> str:
+    """AI 와 한 번 주고받고 답을 돌려준다. 변경안이 있으면 확인 카드로 넘긴다."""
+
+    def calculate() -> dict:
+        if not ss.cart:
+            return {"error": "담은 테마가 없습니다."}
+        run_schedule()
+        return ai_agent.summarize(ss.result)
+
+    # 검증은 run_schedule() 이 플랜마다 engine.validate_plan() 으로 이미 해 두었다
+    def check() -> dict:
+        plans = ai_agent.summarize(ss.result).get("plans") or []
+        return {"checked": [{"plan": x["plan"], "violations": x["violations"]} for x in plans]} if plans else {"error": "검사할 일정이 없습니다."}
+
+    box = ai_agent.Toolbox(ai_context(), lambda d: draft_lines(d)[0], calculate, check)
+    base = int(ss.get("base_plan") or 0)
+    reply = ai_agent.respond(
+        text, box, ai_agent.summarize(ss.result), history, base,
+        key=str(secrets.get("GEMINI_API_KEY") or "").strip(),
+        model=str(secrets.get("GEMINI_MODEL") or "") or None,
+        allow=lambda: ai_limit().take(today_kst()),
+    )
+    if box.draft:
+        ss.draft, ss.draft_from = box.draft, "chat"
+    return reply
+
+
+def say(role: str, text: str) -> None:
+    ss.chat = [*ss.chat, {"role": role, "text": text}][-20:]
+
+
+def explain_result() -> None:
+    """확인 뒤 계산한 결과를 설명한다. AI 를 못 쓰면 엔진 결과로 만든 요약을 보여 준다."""
+    if not has_ai_key():
+        return
+    try:
+        say("assistant", talk(ai_agent.EXPLAIN, ss.chat))
+    except ai_client.AIError:
+        say("assistant", ai_agent.plain_summary(ai_agent.summarize(ss.result)))
+
+
+def send_message(text: str) -> None:
+    ss.draft, ss.chat_note = None, None
+    if ss.counts["ask"] >= MAX_ASKS:
+        ss.chat_note = "이번 접속에서 쓸 수 있는 요청 횟수를 넘었습니다. 위에서 직접 바꿔 주세요."
+        return
+    ss.counts["ask"] += 1
+    history = list(ss.chat)
+    say("user", text)
+    try:
+        say("assistant", talk(text, history))
+    except ai_client.AIError as exc:
+        ss.chat = history
+        ss.chat_note = f"{exc} 테마와 조건은 위에서 직접 바꿀 수 있습니다."
+
+
+def step_chat() -> None:
+    if not has_ai_key():
+        return
+    st.markdown("#### 💬 대화로 일정 고치기")
+    for m in ss.chat[-6:]:
+        with st.chat_message(m["role"], avatar="🙂" if m["role"] == "user" else "🤖"):
+            st.markdown(plain(m["text"]))
+    if ss.draft and ss.draft_from == "chat":
+        show_draft()
+    plans = (ss.result or {}).get("plans") or []
+    if len(plans) > 1:
+        if ss.get("base_plan") not in range(len(plans)):
+            ss.base_plan = 0
+        st.selectbox("어느 플랜을 기준으로 고칠까요?", range(len(plans)), format_func=lambda i: plans[i]["label"], key="base_plan")
+    with st.form("chat_form", border=False, clear_on_submit=True):
+        text = st.text_input("메시지", key="chat_text", max_chars=ai_request.MAX_INPUT, placeholder="예: 두 번째 테마 빼고 더 여유 있게 해 줘", label_visibility="collapsed")
+        st.caption("🔒 입력한 내용은 Google AI로 전송되니 개인정보를 적지 마세요.")
+        sent = st.form_submit_button("💬 보내기", width="stretch")
+    if sent and text.strip():
+        with st.spinner("💭 생각하는 중입니다"):
+            send_message(text.strip())
+        st.rerun()
+    if ss.get("chat_note"):
+        st.warning(f"🤖 {ss.chat_note}")
 
 
 def stores_in(region: str) -> list[dict]:
@@ -924,6 +1014,7 @@ def show_result() -> None:
         for w in result.get("warnings") or []:
             st.warning(w)
         st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 1단계에서 시간을 넓히거나 하루 늘리기")
+        step_chat()
         return
     plans = result["plans"]
     st.subheader(f"🏆 추천 플랜 {len(plans)}개")
@@ -936,6 +1027,7 @@ def show_result() -> None:
         ends = ", ".join(f"{d['date_label']} {d['end']}" for d in plan["days"] if d["themes"])
         rows.append(f'<div class="es-line"><div><b>{esc(plan["label"])}</b><div class="es-sub">{esc(ends)} 종료</div></div><div>⏳ 대기 {plan["total_wait_min"]:.0f}분</div></div>')
     show_html("".join(rows))
+    step_chat()
     for pt, plan in zip(st.tabs([plan["label"] for plan in plans]), plans):
         with pt:
             render_plan(plan, dataset)

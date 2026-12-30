@@ -37,6 +37,16 @@ def ctx(trip=(D1, D2), cart=None, **day):
     }
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """결과 설명은 2단계 테스트(test_ai_agent.py)에서 다룬다. 여기서는 실패한 것으로 두어 요약으로 이어지게 한다."""
+
+    def fail(*a, **k):
+        raise client.AIError("server", "테스트")
+
+    monkeypatch.setattr(client, "run_tools", fail)
+
+
 def reply(**fields):
     return lambda *a, **k: fields
 
@@ -218,6 +228,7 @@ def test_confirm_then_calculate(monkeypatch):
     plan = at.session_state["result"]["plans"][0]
     assert plan["_violations"] == [] and [b["name"] for b in plan["days"][1]["themes"]] == ["잉카"]
     assert plan["days"][0]["themes"][0]["start_min"] >= 13 * 60
+    assert "플랜 A" in at.session_state["chat"][-1]["text"]   # AI 설명이 실패해도 엔진 결과로 요약한다
     assert len(calls) == 1
     # 날짜 수정 화면에 다녀와도 조건이 남는다
     at.button(key="trip_edit").click()
@@ -253,7 +264,7 @@ def test_api_error_keeps_scheduler_working(monkeypatch):
 def test_session_limit_blocks_ai_but_not_scheduler(monkeypatch):
     monkeypatch.setattr(client, "generate_json", lambda *a, **k: pytest.fail("한도를 넘으면 AI 를 부르면 안 된다"))
     at = start(GEMINI_API_KEY=KEY)
-    at.session_state["counts"] = {"ask": 20, "lookup": 0}
+    at.session_state["counts"] = {"ask": 30, "lookup": 0}
     ask(at, "잉카", confirm=False)
     assert any("횟수를 넘었습니다" in w.value for w in at.warning)
     at.session_state["region"] = "대구"
