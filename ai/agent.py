@@ -20,7 +20,7 @@ from typing import Any, Callable
 import engine
 
 from . import client
-from .parse_request import MAX_INPUT, SCHEMA, build_prompt, has_changes, validate
+from .parse_request import MAX_INPUT, SCHEMA, build_prompt, has_changes, validate, with_store
 
 MAX_HISTORY = 6
 
@@ -49,6 +49,8 @@ SYSTEM = """너는 방탈출 일정 앱의 도우미다. 이미 만든 일정을
 - 시간, 이동, 비용을 직접 계산하거나 지어내지 않는다. 현재 상태와 도구 결과에 적힌 값만 그 표기 그대로 쓴다.
 - 조건을 바꿔 달라고 하면 change_conditions 를 한 번 쓰고, 무엇을 바꿀지 말한 뒤 아래 카드에서 확인해 달라고 한다. 이미 바꿨다고 말하지 않는다.
 - "첫 번째 테마", "두 번째 테마"는 기준 플랜의 no 순서다. 테마를 뺄 때는 excluded_theme_ids 에 그 테마의 id 를 적는다.
+- 테마 이름은 상태에 적힌 대로 매장 이름을 괄호로 붙여 쓴다. 예: 잉카 (지구별방탈출 대구점)
+- "패기"는 그 테마를 일찍 끝낼 수 있다는 뜻이며 early_finish 에 테마마다 적는다. 어느 테마인지, 몇 분인지 모르면 묻는다. need_early 는 실제로 일찍 끝내야 하는 시간이다.
 - "더 여유 있게"는 style 을 relaxed 로, "더 빡빡하게"는 tight 로 바꾼다. 이미 그 값이면 시간대를 넓힐지, 테마를 뺄지 묻는다.
 - 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 시간은 days 에 적는다. 여행 날짜를 바꿀 때만 trip_dates 를 채운다.
 - "확인 대기 중인 변경안"이 있으면, 새 요청에 그 내용까지 합쳐 change_conditions 를 부른다. 사용자가 취소한 부분만 뺀다.
@@ -73,7 +75,7 @@ def summarize(result: dict[str, Any] | None) -> dict[str, Any]:
             "status": "맞는 일정이 없음",
             "reason": diag.get("reason") or "조건을 모두 만족하는 일정이 없습니다.",
             "infeasible": [f"{t.get('name')}: {t.get('reason')}" for t in diag.get("infeasible_themes") or []],
-            "suggestions": [re.sub(r"\([a-z_]+\)", "", str(x)) for x in diag.get("suggestions") or []],
+            "suggestions": [re.sub(r"\([a-z_]+\)", "", str(x)) for x in diag.get("suggestions") or [] if "패기" not in str(x) and "빡센" not in str(x)] + ["일찍 끝낼 자신이 있는 테마에 패기를 정해 보세요."],
         }
     plans = []
     for plan in result["plans"]:
@@ -81,8 +83,8 @@ def summarize(result: dict[str, Any] | None) -> dict[str, Any]:
         for day in plan["days"]:
             for b in day["themes"]:
                 no += 1
-                themes.append({"no": no, "id": b["theme_id"], "name": b["name"], "store": b["store_name"], "date": day["date"], "day": engine.date_label_ko(day["date"]), "start": b["start_label"], "end": b["end_label"], "wait": f"{b['wait_before_min'] or 0:.0f}분"})
-        plans.append({"plan": plan["label"], "themes": themes, "total_wait": f"{plan['total_wait_min']:.0f}분", "total_cost": f"{plan['total_cost']:,}원", "violations": plan.get("_violations") or []})
+                themes.append({"no": no, "id": b["theme_id"], "name": with_store(b["name"], b["store_name"]), "date": day["date"], "day": engine.date_label_ko(day["date"]), "start": b["start_label"], "end": b["end_label"], "wait": f"{b['wait_before_min'] or 0:.0f}분", "need_early": f"{b.get('need_early') or 0}분"})
+        plans.append({"plan": plan["label"], "themes": themes, "total_wait": f"{plan['total_wait_min']:.0f}분", "total_cost": f"{plan['total_cost']:,}원", "shortest_rest": f"{plan['min_rest_min']:.0f}분" if plan.get("min_rest_min") is not None else None, "violations": plan.get("_violations") or []})
     return {"status": "계산 완료", "plans": plans, "warnings": [str(w) for w in result.get("warnings") or []]}
 
 
@@ -96,8 +98,14 @@ def plain_summary(summary: dict[str, Any], base: int = 0) -> str:
     days: dict[str, list[str]] = {}
     for t in plan["themes"]:
         days.setdefault(t["day"], []).append(f"{t['start']} {t['name']}")
-    flow = " / ".join(f"{d} " + ", ".join(items) for d, items in days.items())
-    return f"{plan['plan']}은 {flow} 순서입니다. 총 대기는 {plan['total_wait']}, 비용은 {plan['total_cost']}입니다."
+    lines = [f"🗓️ {plan['plan']} 순서예요."]
+    for d, items in days.items():
+        lines += [f"📅 {d}", *items]
+    lines.append(f"⏳ 총 대기 {plan['total_wait']}, 💰 비용 {plan['total_cost']}")
+    early = [f"{t['name']} {t['need_early']}" for t in plan["themes"] if t.get("need_early", "0분") != "0분"]
+    if early:
+        lines.append("⚡ 일찍 끝내야 하는 테마: " + ", ".join(early))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -171,12 +179,21 @@ def is_grounded(reply: str, evidence: str) -> bool:
     return facts(reply) <= known
 
 
+def name_with_store(text: str, ctx: dict[str, Any]) -> str:
+    """AI 가 매장 이름을 빠뜨렸으면, 담은 테마가 처음 나오는 곳에 괄호로 붙인다."""
+    for t in sorted((t for t in ctx["catalog"] if t["id"] in ctx["cart"] and t.get("store")), key=lambda t: -len(t["name"])):
+        full = with_store(t["name"], t["store"])
+        if full not in text:
+            text = re.sub(rf"(?<![가-힣A-Za-z0-9]){re.escape(t['name'])}(?!\s*\()", lambda _m, full=full: full, text, count=1)
+    return text
+
+
 def build_chat_prompt(text: str, ctx: dict[str, Any], summary: dict[str, Any], history: list[dict[str, str]], base: int, pending: dict[str, Any] | None = None) -> str:
     clean = lambda v: str(v).replace("<", " ").replace(">", " ")  # noqa: E731
     talk = "\n".join(f"{'사용자' if m['role'] == 'user' else '도우미'}: {clean(m['text'])}" for m in history[-MAX_HISTORY:])
     plans = summary.get("plans") or []
     label = plans[min(base, len(plans) - 1)]["plan"] if plans else "없음"
-    waiting = {k: v for k, v in (pending or {}).items() if v and k in ("trip_dates", "days", "options", "style", "add", "remove", "pins")}
+    waiting = {k: v for k, v in (pending or {}).items() if v and k in ("trip_dates", "days", "options", "style", "add", "remove", "pins", "paces")}
     return f"기준 플랜: {label}\n확인 대기 중인 변경안(시각은 0시부터 센 분): {json.dumps(waiting, ensure_ascii=False) if waiting else '없음'}\n현재 결과: {json.dumps(summary, ensure_ascii=False)}\n<대화>\n{talk}\n</대화>\n" + build_prompt(text, ctx)
 
 
@@ -194,9 +211,9 @@ def respond(
     prompt = build_chat_prompt(text[:MAX_INPUT], box.ctx, summary, history, base, box.pending)
     reply = client.run_tools(prompt, SYSTEM, TOOLS, box.execute, key, model, allow)
     options = box.ctx["options"]
-    evidence = f"{prompt} {options.get('players')}명 {options.get('slack_min')}분 {len(box.ctx['trip'] or [])}일 " + json.dumps(box.outputs, ensure_ascii=False)
+    evidence = f"{prompt} {options.get('players')}명  {len(box.ctx['trip'] or [])}일 " + json.dumps(box.outputs, ensure_ascii=False)
     if reply and is_grounded(reply, evidence):
-        return reply[:600]
+        return name_with_store(reply[:600], box.ctx)
     if box.draft is not box.pending:
         return "말씀하신 내용을 아래 카드에 정리했습니다. 맞는지 확인해 주세요."
     latest = next((o for o in reversed(box.outputs) if "plans" in o or "reason" in o), summary)

@@ -22,7 +22,7 @@ import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "ai.client", "llm", "ai.parse_request", "ai.agent")
+LOCAL_MODULES = ("engine", "storage", "api_clients", "timetable", "pace", "ai.client", "llm", "ai.parse_request", "ai.agent")
 
 
 def refresh_modules() -> tuple[int, ...]:
@@ -43,6 +43,7 @@ CODE_VERSION = refresh_modules()
 import api_clients  # noqa: E402
 import engine  # noqa: E402
 import llm  # noqa: E402
+import pace  # noqa: E402
 import storage as storage_mod  # noqa: E402
 import timetable  # noqa: E402
 from ai import agent as ai_agent  # noqa: E402
@@ -53,13 +54,13 @@ st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_ic
 
 WEEKDAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
 MODE_LABELS = {"transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "🚕 택시"}
-STYLE_LABELS = {"tight": "🔥 빡센 일정이 좋아요", "relaxed": "🌿 여유로운 일정이 좋아요"}
+STYLE_LABELS = pace.STYLE_NAMES
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
 MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
-OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_slack": 0, "opt_same_store": True, "opt_max_plans": 3}
+OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
-OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "slack_min": "opt_slack", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
+OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
 
 # 색은 .streamlit/config.toml 의 테마와 맞춘다. 사용자 입력은 반드시 esc() 를 거쳐 HTML 에 넣는다.
 CSS = """
@@ -95,7 +96,13 @@ CSS = """
 .es-slots b {font-weight: 600; margin-right: .35rem;}
 .es-list {margin: .3rem 0 .9rem;}
 .es-list > div {padding: .2rem 0;}
-[data-testid="stChatMessage"] {padding: .5rem 0; background: transparent;}
+.es-msg {display: flex; gap: .5rem; align-items: flex-end; margin-bottom: 1rem; line-height: 1.55; word-break: keep-all; overflow-wrap: anywhere;}
+.es-msg .bubble {max-width: 82%; padding: .65rem .9rem; border-radius: 18px;}
+.es-msg.bot .bubble {background: #F1F5F4; color: #1B2024; border-bottom-left-radius: 4px;}
+.es-msg.me {justify-content: flex-end;}
+.es-msg.me .bubble {background: #0B6E5B; color: #FFFFFF; border-bottom-right-radius: 4px;}
+.es-msg .face {font-size: 1.35rem; line-height: 1; padding-bottom: .3rem;}
+[class*="st-key-chips_"] button {text-align: left; height: auto;}
 [class*="st-key-chips_"] {gap: .5rem;}
 .es-line {display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid #E6E8EB;}
 .es-line > :last-child {text-align: right; flex: none; max-width: 55%;}
@@ -150,27 +157,41 @@ def storage_config_key(sec: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def full_name(name, store) -> str:
+    """테마 이름은 어디서나 매장과 함께 보여 준다: 접견 (서울이스케이프룸 대구 동성로점)"""
+    return ai_request.with_store(name, store)
+
+
+def theme_name_html(name, store) -> str:
+    return f'<span class="es-name">{esc(name)}</span> <span class="es-sub">({esc(store)})</span>' if store else f'<span class="es-name">{esc(name)}</span>'
+
+
 def timeline_html(day: dict) -> str:
     """하루 일정을 세로 타임라인으로 그린다(휴대폰에서도 가로 스크롤 없음)."""
     out = [f'<div class="es-day"><b>📅 {esc(day["date_label"])}</b><span class="es-sub">{esc(day["start"])} ~ {esc(day["end"])}, 테마 {day["theme_count"]}개</span></div><div class="es-tl">']
     for b in day["blocks"]:
         if b["kind"] == "theme":
-            notes = [b["store_name"]]
-            if b["overlap_before_min"] and b["overlap_before_min"] > 0:
-                notes.append(f"앞 테마와 {b['overlap_before_min']:.0f}분 겹침")
-            elif b["wait_before_min"] and b["wait_before_min"] > 0:
-                notes.append(f"대기\u00a0{b['wait_before_min']:.0f}분")
-            tag = '<span class="es-tag">🔥 빡센 테마</span>' if b["tight"] else ""
+            notes = []
+            if b["wait_before_min"] and b["wait_before_min"] > 0:
+                notes.append(f"⏳ 시작 전 {b['wait_before_min']:.0f}분 여유")
+            if b.get("need_early"):
+                notes.append(f"⚡ {b['need_early']}분 일찍 끝내야 해요")
+            elif b.get("pace"):
+                notes.append("⚡ 패기 없이도 가능해요")
+            sub = f'<div class="es-sub">{esc(" · ".join(notes))}</div>' if notes else ""
             out.append(
                 f'<div class="t">{esc(b["start_label"])}<small>{esc(b["end_label"])}</small></div>'
-                f'<div class="c theme"><div><span class="es-name">{esc(b["name"])}</span>{tag}'
-                f'<div class="es-sub">{esc(" · ".join(notes))}</div></div></div>'
+                f'<div class="c theme"><div>{theme_name_html(b["name"], b["store_name"])}{sub}</div></div>'
             )
         elif b["kind"] == "travel":
             way = MODE_LABELS.get(b.get("mode"), "이동")
             est = " (추정)" if b.get("estimated") else ""
             out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">{esc(b["to_store_name"])}까지 {way} {b["minutes"]:.0f}분{est}</div>')
     return "".join(out) + "</div>"
+
+
+def item_store(item: dict) -> str:
+    return (stores_by_id.get(item.get("store_id")) or {}).get("name") or item.get("store_name") or ""
 
 
 def open_timeline_html(items: list[dict], live: tuple = ()) -> str:
@@ -185,7 +206,7 @@ def open_timeline_html(items: list[dict], live: tuple = ()) -> str:
         rows = []
         for it in group:
             link = booking_link(it.get("booking_url"), "예약")
-            rows.append(f'<div>{esc(it["theme_name"])} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {link}</div>')
+            rows.append(f'<div>{theme_name_html(it["theme_name"], item_store(it))} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {link}</div>')
         out.append(f'<div class="es-open"><div><span>{esc(head["open_label"] if key else "지금 예약 가능")}</span><span class="es-sub">{esc(status)}</span></div>{"".join(rows)}</div>')
     return "".join(out)
 
@@ -196,8 +217,13 @@ def render_plan(plan: dict, ds: dict) -> None:
     unknown = sum(1 for c in plan["cost_breakdown"] if not c["total"])
     stats = [(f"💰 {players}인 비용", f"{plan['total_cost']:,}원" + (" + α" if unknown else "")), ("⏳ 총 대기", f"{plan['total_wait_min']:.0f}분")]
     if plan["total_overlap_min"]:
-        stats.append(("⚡ 패기 겹침", f"{plan['total_overlap_min']:.0f}분"))
+        stats.append(("⚡ 필요한 패기", f"{plan['total_overlap_min']:.0f}분"))
     show_html(stats_html(stats))
+    facts = [STYLE_LABELS[plan.get("_style", "tight")]]
+    if plan.get("min_rest_min") is not None:
+        facts.append(f"테마 사이 가장 짧은 여유 {plan['min_rest_min']:.0f}분")
+    facts.append(f"하루 최대 {plan.get('max_per_day') or 0}개")
+    show_html(f'<div class="es-sub">{esc(" · ".join(facts))}</div>')
 
     violations = plan.get("_violations")
     if violations is None:
@@ -216,7 +242,7 @@ def render_plan(plan: dict, ds: dict) -> None:
     show_html(open_timeline_html(known, plan.get("_live", ())))
     others = [it for it in plan.get("open_timeline", []) if it not in known]
     if others:
-        rows = "".join(f'<div>{esc(it["theme_name"])} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {booking_link(it.get("booking_url"), "예약 페이지")}</div>' for it in others)
+        rows = "".join(f'<div>{theme_name_html(it["theme_name"], item_store(it))} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {booking_link(it.get("booking_url"), "예약 페이지")}</div>' for it in others)
         show_html(f'<div class="es-open"><div>🔎 오픈 시각은 매장에서 확인하세요</div>{rows}</div>')
 
     with st.expander("💰 비용 내역"):
@@ -224,16 +250,14 @@ def render_plan(plan: dict, ds: dict) -> None:
         for c in plan["cost_breakdown"]:
             note = f'<div class="es-sub">{esc(c["note"])}</div>' if c.get("note") else ""
             price = f"{c['total']:,}원" if c["total"] else "가격 미확인"
-            rows.append(f'<div class="es-line"><div>{esc(c["name"])}{note}</div><b>{price}</b></div>')
+            rows.append(f'<div class="es-line"><div>{theme_name_html(c["name"], c.get("store_name"))}{note}</div><b>{price}</b></div>')
         show_html("".join(rows))
         st.caption("정가와 선결제가 기준입니다. 조조, 심야, 연방 할인은 빠져 있을 수 있습니다.")
     with st.expander("📊 점수 근거"):
         sb = plan.get("score_breakdown", {})
         items = [
             ("같은 매장 연방", "다음 타임을 바로 이어 할수록 높음", sb.get("same_store_bonus", 0)),
-            ("빡센 테마 앞뒤 여유", "뒤 최대 30분, 앞 최대 20분", sb.get("tight_rest_bonus", 0)),
             ("대기", "1분당 -0.2", sb.get("wait_penalty", 0)),
-            ("패기 겹침", "1분당 -1.5", sb.get("overlap_penalty", 0)),
             ("일찍 마감", "종료 제한보다 일찍 끝날수록, 최대 90분", sb.get("finish_early_bonus", 0)),
             ("합계", "높을수록 좋은 플랜", plan["score"]),
         ]
@@ -246,7 +270,7 @@ def init_state() -> None:
     ss.setdefault("view", "chat")
     ss.setdefault("known_themes", {})  # 대화에 나온 매장에서 불러온 테마 {id: {"store_id","name","genre","min"}}
     ss.setdefault("pending_texts", []) # 아직 반영되지 않은 요청들(되물음에 이어서 답할 때 함께 읽는다)
-    ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None}
+    ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None, "pace": 패기(분)}
     ss.setdefault("temp_themes", {})   # 이번 세션에서 등록한 테마
     ss.setdefault("temp_stores", {})
     ss.setdefault("open_store", None)
@@ -257,6 +281,7 @@ def init_state() -> None:
     ss.setdefault("draft", None)       # 말이나 버튼으로 만든 변경안. 확인 버튼을 누르기 전에는 아무것도 바꾸지 않는다
     if ss.setdefault("code_version", CODE_VERSION) != CODE_VERSION:   # 업데이트 전에 만든 확인 카드는 버린다
         ss.code_version = CODE_VERSION
+        ss.result = None
         if ss.draft:
             ss.draft = None
             ss.flash = "앱이 업데이트되었습니다. 요청을 한 번 더 보내 주세요."
@@ -406,7 +431,7 @@ def step_trip() -> None:
         list(STYLE_LABELS),
         index=list(STYLE_LABELS).index((ss.trip or {}).get("style") or "tight"),
         format_func=STYLE_LABELS.get,
-        captions=["쉬는 시간을 줄이고 테마를 이어서 합니다.", "테마 사이에 25분 이상 쉬고, 하루에 몰리지 않게 나눕니다."],
+        captions=list(pace.STYLE_RULES.values()),
         key="trip_style",
         label_visibility="collapsed",
     )
@@ -472,9 +497,9 @@ def store_card(store: dict) -> None:
     for t in themes:
         tid = t["id"]
         with st.container(horizontal=True, vertical_alignment="center", key=f"row_{tid}"):
-            tag = '<span class="es-tag">🔥 빡센 테마</span>' if t.get("tight") else ""
+            tag = ""
             if tid in ss.cart:
-                tag += '<span class="es-in">✅ 담음</span>'
+                tag = '<span class="es-in">✅ 담음</span>'
             facts = [f"⏱️ {t.get('duration_min')}분", f"👥 {t.get('min_players') or '?'}~{t.get('max_players') or '?'}인", f"💰 {price_text(t)}"]
             if t.get("genre"):
                 facts.append(f"🎭 {t['genre']}")
@@ -522,7 +547,7 @@ def ai_context() -> dict:
         catalog.append({"id": tid, "name": t["name"], "store": store.get("name") or "", "region": store.get("region"), "area": store_area(store), "genre": t.get("genre"), "min": t.get("min"), "store_id": t["store_id"]})
     trip = [dict(d) for d in ss.trip["days"]] if ss.trip else None
     options = {name: ss[widget] for name, widget in OPT_WIDGETS.items()}
-    return {"today": today_kst(), "trip": trip, "options": options, "style": (ss.trip or {}).get("style") or "tight", "cart": {k: v["name"] for k, v in ss.cart.items()}, "catalog": catalog}
+    return {"today": today_kst(), "trip": trip, "options": options, "style": (ss.trip or {}).get("style") or "tight", "cart": {k: v["name"] for k, v in ss.cart.items()}, "paces": {k: v["pace"] for k, v in ss.cart.items() if v.get("pace")}, "catalog": catalog}
 
 
 def load_mentioned(text: str) -> None:
@@ -559,7 +584,6 @@ def option_text(name: str, value) -> str:
     return {
         "players": lambda: f"👥 {value}명",
         "mode": lambda: MODE_LABELS[value],
-        "slack_min": lambda: f"⚡ 패기 {value}분",
         "prefer_same_store": lambda: "🏠 같은 매장 이어서" if value else "🏠 매장 순서 상관없음",
         "max_plans": lambda: f"🏆 플랜 {value}개",
     }[name]()
@@ -591,17 +615,23 @@ def current_state(draft: dict | None) -> dict:
     themes = {}
     for tid, item in ss.cart.items():
         day = base[item["day"] - 1] if item["day"] else None
-        themes[tid] = {"name": item["name"], "store_id": item["store_id"], "date": day if day in dates else None, "removed": tid in d["remove"]}
+        themes[tid] = {"name": item["name"], "store_id": item["store_id"], "date": day if day in dates else None, "pace": item.get("pace") or 0, "removed": tid in d["remove"]}
         if tid in d["remove"]:
             changed.add(f"theme_{tid}")
     for tid in d["add"]:
         if tid in names:
-            themes[tid] = {"name": names[tid]["name"], "store_id": names[tid]["store_id"], "date": None, "removed": False, "new": True}
+            themes[tid] = {"name": names[tid]["name"], "store_id": names[tid]["store_id"], "date": None, "pace": 0, "removed": False, "new": True}
             changed.add(f"theme_{tid}")
     for tid, date_ in d["pins"].items():
         if tid in themes:
             themes[tid]["date"] = date_
             changed.add(f"theme_{tid}")
+    for tid, minutes in d["paces"].items():
+        if tid in themes:
+            themes[tid]["pace"] = minutes
+            changed.add(f"theme_{tid}")
+    for t in themes.values():
+        t["store"] = (stores_by_id.get(t["store_id"]) or {}).get("name") or ""
     return {"dates": dates, "windows": windows, "options": options, "style": d["style"] or (ss.trip or {}).get("style") or "tight", "themes": themes, "changed": changed}
 
 
@@ -613,7 +643,8 @@ def dates_text(dates: list[str]) -> str:
 def theme_text(theme: dict, many_days: bool) -> str:
     mark = "➖" if theme["removed"] else "➕" if theme.get("new") else "🎫"
     day = f" · {engine.date_label_ko(theme['date'])}" if theme["date"] and many_days else ""
-    return f"{mark} {theme['name']}{day}" + (" 빼기" if theme["removed"] else "")
+    early = f" · ⚡ 패기 {theme['pace']}분" if theme["pace"] and not theme["removed"] else ""
+    return f"{mark} {full_name(theme['name'], theme['store'])}{day}{early}" + (" 빼기" if theme["removed"] else "")
 
 
 def condition_labels(state: dict) -> dict[str, str]:
@@ -624,7 +655,7 @@ def condition_labels(state: dict) -> dict[str, str]:
         out["dates"] = dates_text(state["dates"])
     for d, window in state["windows"].items():
         out[f"time_{d}"] = f"⏰ {engine.date_label_ko(d)} {window_label(*window)}" if many else f"⏰ {window_label(*window)}"
-    out["style"] = STYLE_LABELS[state["style"]].replace("이 좋아요", "")
+    out["style"] = f"{STYLE_LABELS[state['style']]} · {pace.STYLE_SHORT[state['style']]}"
     out.update({n: option_text(n, v) for n, v in state["options"].items()})
     return out
 
@@ -693,7 +724,7 @@ def edit_time(day: str) -> None:
 
 
 def edit_theme_day(tid: str) -> None:
-    value = ss[f"ed_day_{tid}"]
+    value = ss[f"ed_day_{tid}"] or None
     base = [x["date"] for x in ss.trip["days"]] if ss.trip else []
     item = ss.cart.get(tid)
     saved = base[item["day"] - 1] if item and item["day"] else None
@@ -706,16 +737,29 @@ def edit_theme_day(tid: str) -> None:
     edit(change)
 
 
+def edit_theme_pace(tid: str) -> None:
+    value = int(ss[f"ed_pace_{tid}"] or 0)
+
+    def change(d: dict) -> None:
+        d["paces"].pop(tid, None)
+        if value != ((ss.cart.get(tid) or {}).get("pace") or 0):
+            d["paces"][tid] = value
+
+    edit(change)
+
+
 def toggle_theme(tid: str) -> None:
     def change(d: dict) -> None:
         if tid in d["add"]:
             d["add"] = [x for x in d["add"] if x != tid]
             d["pins"].pop(tid, None)
+            d["paces"].pop(tid, None)
         elif tid in d["remove"]:
             d["remove"] = [x for x in d["remove"] if x != tid]
         else:
             d["remove"] = [*d["remove"], tid]
             d["pins"].pop(tid, None)
+            d["paces"].pop(tid, None)
 
     edit(change)
 
@@ -725,14 +769,17 @@ def editor(name: str, state: dict) -> None:
     if name.startswith("theme_"):
         tid = name[6:]
         theme = state["themes"][tid]
-        store = stores_by_id.get(theme["store_id"]) or {}
-        st.caption(f"🏠 {plain(store.get('name') or '')}")
         if theme["removed"]:
             st.button("↩️ 빼지 않기", key=f"ed_toggle_{tid}", on_click=toggle_theme, args=(tid,))
             return
         if len(state["dates"]) > 1:
-            ss[f"ed_day_{tid}"] = theme["date"]
-            st.radio("언제 할까요?", [None, *state["dates"]], key=f"ed_day_{tid}", format_func=lambda v: engine.date_label_ko(v) if v else "아무 날", on_change=edit_theme_day, args=(tid,))
+            ss[f"ed_day_{tid}"] = theme["date"] or ""   # None 은 "아무것도 안 고름"으로 보여서 빈 글자를 쓴다
+            st.radio("언제 할까요?", ["", *state["dates"]], key=f"ed_day_{tid}", format_func=lambda v: engine.date_label_ko(v) if v else "아무 날", on_change=edit_theme_day, args=(tid,))
+        ss[f"ed_pace_{tid}"] = theme["pace"]
+        st.radio(
+            "⚡ 패기 (선택): 이 테마를 일찍 끝낼 수 있나요?", sorted({0, 5, 10, 15, pace.MAX_PACE, theme["pace"]}), key=f"ed_pace_{tid}", format_func=lambda m: f"{m}분" if m else "안 함", on_change=edit_theme_pace, args=(tid,), horizontal=True,
+            help="제한시간보다 일찍 끝낼 자신이 있을 때만 고르세요. 그만큼 다음 테마를 앞당겨 잡을 수 있습니다.",
+        )
         st.button("🗑️ 이 테마 빼기", key=f"ed_toggle_{tid}", on_click=toggle_theme, args=(tid,))
     elif name == "dates":
         ss.ed_first, ss.ed_length = date.fromisoformat(state["dates"][0]), len(state["dates"])
@@ -753,7 +800,7 @@ def editor(name: str, state: dict) -> None:
             st.caption("끝이 시작보다 이르면 다음 날 새벽으로 봅니다.")
     elif name == "style":
         ss.ed_style = state["style"]
-        st.radio("어떤 일정이 좋으세요?", list(STYLE_LABELS), key="ed_style", format_func=STYLE_LABELS.get, on_change=edit_style)
+        st.radio("어떤 일정이 좋으세요?", list(STYLE_LABELS), key="ed_style", format_func=STYLE_LABELS.get, captions=list(pace.STYLE_RULES.values()), on_change=edit_style)
     else:
         key, args = f"ed_{name}", {"on_change": edit_option, "args": (name,)}
         ss[key] = state["options"][name]
@@ -761,8 +808,6 @@ def editor(name: str, state: dict) -> None:
             st.number_input("인원", 1, 10, key=key, **args)
         elif name == "mode":
             st.radio("이동 수단", list(MODE_LABELS), key=key, format_func=MODE_LABELS.get, **args)
-        elif name == "slack_min":
-            st.slider("패기 허용 (분)", 0, 20, key=key, help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 빡센 테마에는 적용하지 않습니다.", **args)
         elif name == "prefer_same_store":
             st.radio("같은 매장 테마", [True, False], key=key, format_func=lambda v: "이어서 배치" if v else "순서 상관없음", **args)
         else:
@@ -773,7 +818,7 @@ def chips(group: str, names: list[str], labels: dict[str, str], state: dict) -> 
     """조건을 누를 수 있는 단추로 늘어놓는다."""
     with st.container(horizontal=True, key=f"chips_{group}"):
         for name in names:
-            with st.popover(plain(labels[name]), key=f"pop_{group}_{name}"):
+            with st.popover(plain(labels[name]), key=f"pop_{group}_{name}", wrap=True):
                 editor(name, state)
 
 
@@ -809,7 +854,7 @@ def condition_card() -> None:
         if draft and state["dates"]:
             label = "✅ 맞아요, 일정 계산하기" if left else "✅ 맞아요, 테마 고르러 가기"
             if st.button(label, type="primary", width="stretch", key="ai_confirm"):
-                say("assistant", "✅ 반영했어요: " + ", ".join(labels[n] for n in changed))
+                say("assistant", "✅ 반영했어요\n" + "\n".join(labels[n] for n in changed))
                 apply_draft(draft)
                 if left:
                     plan_now()
@@ -852,6 +897,9 @@ def apply_draft(draft: dict) -> None:
     for tid, d in draft["pins"].items():
         if tid in ss.cart:
             ss.cart[tid]["day"] = dates.index(d) + 1 if d in dates else None
+    for tid, minutes in draft["paces"].items():
+        if tid in ss.cart:
+            ss.cart[tid]["pace"] = minutes
     ss.result, ss.draft, ss.edit_note, ss.pending_texts = None, None, None, []
 
 
@@ -873,7 +921,7 @@ def plan_now() -> None:
         run_schedule()
         ss.base_plan = 0
         summary = ai_agent.summarize(ss.result)
-        text = ai_agent.plain_summary(summary)
+        text = ai_agent.name_with_store(ai_agent.plain_summary(summary), ai_context())
         if has_ai_key():
             try:
                 text = talk(ai_agent.EXPLAIN, ss.chat) or text
@@ -953,10 +1001,18 @@ GREETING = "안녕하세요! 언제, 몇 시부터 몇 시 사이에, 어떤 방
 EXAMPLES = "예: 1월 21일부터 1박 2일, 첫날은 오후 1시부터 밤 10시까지. 대구에서 접견이랑 잉카 하고 싶어. 택시로 다닐래."
 
 
+def show_bubble(role: str, text: str) -> None:
+    """도우미는 왼쪽, 사용자는 오른쪽 말풍선. 글은 모두 esc() 를 거친다."""
+    body = "<br>".join(esc(line) for line in text.split("\n"))
+    if role == "user":
+        st.markdown(f'<div class="es-msg me" role="note" aria-label="내 말"><div class="bubble">{body}</div></div>', unsafe_allow_html=True)
+    else:
+        st.markdown(f'<div class="es-msg bot" role="note" aria-label="도우미 말"><span class="face">🤖</span><div class="bubble">{body}</div></div>', unsafe_allow_html=True)
+
+
 def chat_view() -> None:
     for m in [{"role": "assistant", "text": GREETING}, *ss.chat[-8:]] if len(ss.chat) <= 8 else ss.chat[-8:]:
-        with st.chat_message(m["role"], avatar="🙂" if m["role"] == "user" else "🤖"):
-            st.markdown("  \n".join(plain(line) for line in m["text"].split("\n")))
+        show_bubble(m["role"], m["text"])
     condition_card()
     plans = (ss.result or {}).get("plans") or []
     started = bool(ss.trip or ss.draft)
@@ -1022,7 +1078,7 @@ def step_pick() -> None:
                 store_card(store)
     register_store()
     if ss.cart:
-        names = ", ".join(str(c["name"]) for c in ss.cart.values())
+        names = ", ".join(full_name(c["name"], (stores_by_id.get(c["store_id"]) or {}).get("name")) for c in ss.cart.values())
         show_html(f'<b>🧺 담은 테마 {len(ss.cart)}개</b><div class="es-sub">{esc(names)}</div>')
         if st.button("✅ 다 골랐어요, 일정 계산하기", type="primary", width="stretch", key="pick_done"):
             ss.view = "chat"
@@ -1164,7 +1220,9 @@ def run_schedule() -> None:
     days = ss.trip["days"]
     loaded = load_many(list(dict.fromkeys(c["store_id"] for c in ss.cart.values())))
     current = {t["id"]: t for items, _ in loaded.values() for t in items}
-    missing = [c["name"] for tid, c in ss.cart.items() if tid not in current]
+    missing = [full_name(c["name"], (stores_by_id.get(c["store_id"]) or {}).get("name")) for tid, c in ss.cart.items() if tid not in current]
+    paces = {tid: c.get("pace") or 0 for tid, c in ss.cart.items()}
+    current = {tid: pace.shorten(t, paces.get(tid, 0)) for tid, t in current.items()}
     selected = [{"theme_id": tid, "theme": current[tid], "pinned_date": days[c["day"] - 1]["date"] if c["day"] else None} for tid, c in ss.cart.items() if tid in current]
     if not selected:
         ss.result = {"ok": False, "diagnostics": {"reason": "담은 테마의 시간표를 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요."}}
@@ -1172,18 +1230,11 @@ def run_schedule() -> None:
     ds = {**dataset, "themes": list(current.values())}
     resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
     base = dict(
-        slack_min=ss.opt_slack, mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
+        mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
         prefer_same_store=ss.opt_same_store,
     )
-    variants: list[tuple[dict, str]] = [({}, "")]
-    if ss.trip["style"] == "relaxed":
-        per_day = -(-len(selected) // len(days))
-        variants = [
-            ({"min_gap_min": 25, "max_themes_per_day": per_day}, ""),
-            ({"min_gap_min": 25}, "하루에 고르게 나누면 맞는 일정이 없어, 25분 휴식만 지켰습니다."),
-            ({"min_gap_min": 10}, "25분씩 쉬는 일정이 없어, 휴식을 10분으로 줄였습니다."),
-            ({}, "여유로운 일정이 나오지 않아, 쉬는 시간 없이 맞췄습니다."),
-        ]
+    variants = pace.style_steps(ss.trip["style"], len(selected), len(days))
+    min_gap = 0
     # 종료 시각을 비운 날은 이른 마감부터 시도해 필요 이상으로 늦어지지 않게 한다
     open_ended = any(not d["end"] for d in days)
     result: dict = {}
@@ -1199,12 +1250,16 @@ def run_schedule() -> None:
             if result.get("ok"):
                 break
         if result.get("ok"):
+            min_gap = extra.get("min_gap_min", 0)
             if note:
                 result.setdefault("warnings", []).append("🌿 " + note)
             break
     refs: dict[str, list[str]] = {}
     for plan in result.get("plans") or []:
         plan["_violations"] = engine.validate_plan(plan, ds, travel_time_fn=resolver)
+        pace.restore(plan, paces, min_gap)
+        plan["_violations"] += pace.check(plan)
+        plan["_style"] = ss.trip["style"]
         plan["_live"] = []
         for d in plan["days"]:
             for b in d["themes"]:
@@ -1233,7 +1288,7 @@ def show_result() -> None:
         if diag.get("reason"):
             st.error(diag["reason"])
         for inf in diag.get("infeasible_themes") or []:
-            st.markdown(f"- **{inf['name']}**: {inf['reason']}")
+            st.markdown("- " + plain(ai_agent.name_with_store(f"{inf['name']}: {inf['reason']}", ai_context())))
         for w in result.get("warnings") or []:
             st.warning(w)
         st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 위 조건에서 시간을 넓히거나 하루 늘리기")
@@ -1268,9 +1323,11 @@ def usage() -> None:
     with st.expander("ℹ️ 사용법과 데이터 출처"):
         st.markdown(
             """
+- 🏃 **바쁜 일정**: 테마 사이에 이동시간만 두고 이어서 합니다. 🌿 **여유로운 일정**: 이동시간을 빼고 30분 이상 쉬고, 테마를 날짜별로 고르게 나눕니다.
 - 🟢 **예약 가능**: 매장 예약 페이지에서 지금 비어 있는 시각입니다. 30분마다 새로 확인합니다.
 - 🕒 **같은 요일 기준**: 아직 예약이 열리지 않은 날은 열려 있는 같은 요일의 시간표를 씁니다.
 - 📋 **저장된 시간표**: 자동 조회를 허용하지 않는 매장은 사람이 확인해 둔 시간표를 씁니다.
+- ⚡ **패기**: 제한시간보다 일찍 끝낼 자신이 있는 테마에만 고르는 선택 사항입니다. 담은 테마를 눌러 정합니다.
 - 일정 계산은 AI가 아니라 스케줄링 알고리즘이 합니다. AI는 요청을 읽고 결과를 설명하는 데만 씁니다.
 - 매장 공식 예약 페이지만 이용자가 요청할 때 조회하고, 매장의 자동 접근 규칙(robots.txt)을 지킵니다.
 """

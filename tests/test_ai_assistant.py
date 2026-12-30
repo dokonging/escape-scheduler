@@ -30,7 +30,7 @@ def ctx(trip=(D1, D2), cart=None, **day):
     return {
         "today": date(2026, 12, 30),
         "trip": [{"date": d, "start": None, "end": None, **day} for d in trip] or None,
-        "options": {"players": 2, "mode": "transit", "slack_min": 0, "prefer_same_store": True, "max_plans": 3},
+        "options": {"players": 2, "mode": "transit", "prefer_same_store": True, "max_plans": 3},
         "style": "tight",
         "cart": cart or {},
         "catalog": CATALOG,
@@ -115,7 +115,7 @@ def test_no_trip_yet():
 
 
 def test_out_of_range_values_and_wrong_types():
-    raw = {"players": 99, "slack_min": 21, "max_plans": True, "mode": "rocket", "prefer_same_store": "yes", "style": "??", "days": "x", "pinned_dates": [3], "selected_theme_ids": "a", "missing_info": {"x": 1}}
+    raw = {"players": 99, "early_finish": [{"theme_id": "a", "minutes": 21}], "max_plans": True, "mode": "rocket", "prefer_same_store": "yes", "style": "??", "days": "x", "pinned_dates": [3], "selected_theme_ids": "a", "missing_info": {"x": 1}}
     d = pr.validate(raw, ctx())
     assert not pr.has_changes(d) and not d["questions"] and len(d["rejected"]) == 4
 
@@ -125,6 +125,13 @@ def test_meals_are_not_guessed_as_hours():
     assert d["options"] == {"mode": "taxi"} and d["days"] == {} and pr.MEAL_NOTE in d["unsupported"]
     d, _ = pr.parse_request("잉카 하고 저녁 먹을래", ctx(), "")
     assert d["add"] == ["c"] and d["unsupported"] == [pr.MEAL_NOTE]
+
+
+def test_early_finish_belongs_to_a_theme():
+    d = pr.validate({"early_finish": [{"theme_id": "a", "minutes": 10}, {"theme_id": "ghost", "minutes": 5}]}, ctx(cart={"a": "접견"}))
+    assert d["paces"] == {"a": 10} and d["add"] == [] and "ghost" in d["rejected"][0]
+    d, _ = pr.parse_request("잉카는 패기 15분", ctx(), "")
+    assert d["paces"] == {"c": 15} and d["add"] == ["c"]
 
 
 def test_moving_dates_keeps_hours_by_day_order():
@@ -260,7 +267,7 @@ def test_question_has_no_card_and_answer_is_read_together(monkeypatch):
     at = ask(fresh(GEMINI_API_KEY=KEY), "오후쯤 적당히", confirm=False)
     assert at.session_state["draft"] is None and not has_button(at, "ai_confirm")
     assert "몇 시부터요?" in said(at) and "후기 추천" in said(at)
-    assert not any("![x](" in m.value for m in at.markdown)
+    assert all("es-msg" in m.value for m in at.markdown if "![x](" in m.value)   # 말풍선 안에서는 글자 그대로 보인다
     ask(at, "21일 2시부터", confirm=False)
     assert "오후쯤 적당히" in prompts[1] and "21일 2시부터" in prompts[1]
     assert "⏰ 14:00부터" in card(at)["changed"]

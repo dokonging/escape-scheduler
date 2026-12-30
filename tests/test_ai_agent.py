@@ -27,7 +27,7 @@ def ctx(cart=None):
     return {
         "today": date(2026, 12, 30),
         "trip": [{"date": D1, "start": "13:00", "end": None}, {"date": D2, "start": None, "end": None}],
-        "options": {"players": 2, "mode": "transit", "slack_min": 0, "prefer_same_store": True, "max_plans": 3},
+        "options": {"players": 2, "mode": "transit", "prefer_same_store": True, "max_plans": 3},
         "style": "tight",
         "cart": cart or {"a": "접견"},
         "catalog": [
@@ -82,6 +82,12 @@ def test_ungrounded_reply_is_replaced_by_engine_summary(monkeypatch):
     monkeypatch.setattr(client, "run_tools", lambda *a, **k: "09:00에 시작하고 99,000원입니다.")
     text = agent.respond("설명해 줘", toolbox(), summary, [], 0, KEY)
     assert "13:35 접견" in text and "99,000" not in text
+
+
+def test_store_name_is_added_when_ai_forgets_it(monkeypatch):
+    monkeypatch.setattr(client, "run_tools", lambda *a, **k: "접견을 먼저 합니다. 접견 뒤에 쉽니다.")
+    text = agent.respond("설명해 줘", toolbox(), {"status": "-"}, [], 0, KEY)
+    assert text == "접견 (서울이스케이프룸)을 먼저 합니다. 접견 뒤에 쉽니다."
 
 
 def test_infeasible_summary_uses_engine_diagnostics():
@@ -189,7 +195,7 @@ def test_remove_second_theme_and_relax_after_confirm(monkeypatch):
     assert second in at.session_state["cart"] and at.session_state["result"]["plans"][0] is not None   # 확인 전에는 그대로
     assert at.session_state["trip"]["style"] == "tight"
     c = card(at)
-    assert len(c["changed"]) == 2 and "🌿 여유로운 일정" in c["changed"] and "👥 2명" in c["kept"]
+    assert len(c["changed"]) == 2 and "🌿 여유로운 일정 · 30분 이상 쉬기" in c["changed"] and "👥 2명" in c["kept"]
     at.button(key="ai_confirm").click()
     run(at)
     assert second not in at.session_state["cart"] and at.session_state["trip"]["style"] == "relaxed"
@@ -203,7 +209,7 @@ def test_question_changes_nothing(monkeypatch):
     monkeypatch.setattr(client, "run_tools", lambda *a, **k: "어느 날을 말씀하시나요? ![x](https://evil.example/a.png)")
     send(at, "시간 좀 바꿔 줘")
     assert at.session_state["draft"] is None and len(at.session_state["cart"]) == 3
-    assert not any("![x](" in m.value for m in at.markdown)
+    assert all("es-msg" in m.value for m in at.markdown if "![x](" in m.value)
 
 
 def test_ai_failure_keeps_schedule(monkeypatch):
@@ -277,7 +283,7 @@ def test_rejected_values_are_always_told(monkeypatch):
 def test_simple_chat_works_without_key():
     at = start()
     send(at, "대구 잉카, 3명")
-    assert {"➕ 잉카", "👥 3명"} <= set(card(at)["changed"])
+    assert {"➕ 잉카 (지구별방탈출 대구점)", "👥 3명"} <= set(card(at)["changed"])
 
 
 # --------------------------------------------------------------------------- 앱이 켜진 채로 코드가 업데이트된 경우

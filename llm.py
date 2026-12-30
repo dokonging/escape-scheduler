@@ -15,7 +15,7 @@ from ai.client import DEFAULT_MODEL
 
 API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MODES = {"walk": "도보", "transit": "대중교통", "taxi": "택시"}
-STYLES = {"tight": "빡센 일정", "relaxed": "여유로운 일정"}
+STYLES = {"tight": "바쁜 일정", "relaxed": "여유로운 일정"}
 
 
 class LLMError(RuntimeError):
@@ -88,6 +88,7 @@ def clean_intent(raw: dict[str, Any], ids: set[str], n_days: int) -> dict[str, A
         "theme_ids": [i for i in dict.fromkeys(id_list(raw.get("theme_ids")) + list(pins)) if i not in exclude],
         "exclude_ids": exclude,
         "pins": {k: v for k, v in pins.items() if k not in exclude},
+        "paces": {p["theme_id"]: p["minutes"] for p in items(raw.get("paces")) if p.get("theme_id") in ids and isinstance(p.get("minutes"), int)},
         "players": players if isinstance(players, int) and not isinstance(players, bool) and 1 <= players <= 10 else None,
         "mode": raw.get("mode") if raw.get("mode") in list(MODES) else None,
         "meal": raw.get("meal") is True,
@@ -108,7 +109,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
     """AI 없이 자주 쓰는 표현만 해석한다: 테마·매장 이름, 인원, 이동 수단, 일차, 시각."""
     n_days = len(days)
     clauses = [c for c in re.split(r"[.,!?\n]|(?:하고|이고|고)\s", text) if c.strip()]
-    raw: dict[str, Any] = {"theme_ids": [], "exclude_ids": [], "pins": [], "windows": []}
+    raw: dict[str, Any] = {"theme_ids": [], "exclude_ids": [], "pins": [], "paces": [], "windows": []}
 
     def day_in(clause: str) -> int | None:
         if re.search(r"첫\s?날|첫째\s?날", clause):
@@ -136,6 +137,9 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
             raw["exclude_ids" if negative else "theme_ids"].append(t["id"])
             if day and not negative:
                 raw["pins"].append({"theme_id": t["id"], "day": day})
+        early = re.search(r"패기\D{0,4}(\d{1,2})\s?분|(\d{1,2})\s?분\D{0,4}패기", clause)
+        if early and not negative:
+            raw["paces"] += [{"theme_id": t["id"], "minutes": int(early.group(1) or early.group(2))} for t in found]
         window: dict[str, Any] = {"start": None, "end": None}
         for m in re.finditer(r"(오전|아침|오후|저녁|밤|새벽)?\s?(\d{1,2})(?::([0-5]\d)|시(?:\s?(반)|\s?([0-5]?\d)분)?)\s?(이후|부터|이전|전|까지)", clause):
             half, hour, minute = m.group(1), int(m.group(2)), int(m.group(3) or (30 if m.group(4) else m.group(5) or 0))
@@ -153,7 +157,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
         raw["players"] = int(m.group(1)) if m.group(1) else _NUM[m.group(2)]
     raw["mode"] = "taxi" if "택시" in text else "walk" if re.search(r"걸어|도보", text) else "transit" if re.search(r"대중교통|버스|지하철", text) else None
     raw["meal"] = bool(re.search(r"(?:점심|저녁)(?!\s?\d)|식사|밥|카페|커피", text))
-    raw["style"] = "relaxed" if re.search(r"여유|느긋|천천", text) else "tight" if re.search(r"빡세|빡센|촘촘|꽉", text) else None
+    raw["style"] = "relaxed" if re.search(r"여유|느긋|천천", text) else "tight" if re.search(r"바쁘|바쁜|빡세|빡센|빡빡|촘촘|꽉", text) else None
     return clean_intent(raw, {t["id"] for t in catalog}, n_days)
 
 
