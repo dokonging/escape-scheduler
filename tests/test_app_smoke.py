@@ -509,3 +509,78 @@ def test_photo_rows_fill_the_form_for_review():
     next(b for b in at.button if "시간표 저장" in b.label).click()
     run(at)
     assert at.session_state["manual"]["plus_escape"]["luna_village"]["times"] == {"*": ["11:00"]}
+
+
+# --------------------------------------------------------------------------- 운영진 목록
+def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    def fake(sync, target, today, get=None):
+        day = fake_eve(sync, target, today)
+        day.update(kind="live", source_date=target.isoformat(), themes=[{**day["themes"][0], "name": "홍대유령", "slots": [{"time": "12:00", "available": False}, {"time": "14:00", "available": True}]}])
+        return day
+
+    monkeypatch.setattr(timetable, "fetch_eve", fake)
+    sid = "seoul_escape_hongdae"
+    at = start("당일치기", view="pick", ADMIN_PASSWORD="testpw")
+    at.session_state["region"], at.session_state["open_store"] = "서울", sid
+    run(at)
+    stored = lambda: next(t for t in json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))["themes"] if t["name"] == "홍대유령")  # noqa: E731
+    first = stored()
+    assert first["price_unknown"] and first["open_rule_unknown"] and first["time_slots"] == ["12:00", "14:00"]   # 마감된 시각도 시간표에는 남긴다
+    at.button(key=f"add_{first['id']}").click()
+    run(at)
+    at.button(key="pick_done").click()
+    run(at)
+    assert any("비용 미확인" in html for _, html in bubbles(at)) and not any("0원" in html for _, html in bubbles(at))
+
+    admin(at)
+    at.selectbox(key="catalog_store").set_value(sid)
+    run(at)
+    k = f"{sid}_{first['id']}"
+    at.number_input(key=f"ct_price_{k}").set_value(26000)
+    at.text_input(key=f"ct_table_{k}").set_value("3인 69,000")
+    at.number_input(key=f"ct_days_{sid}").set_value(7)
+    at.time_input(key=f"ct_clock_{sid}").set_value(time(0, 0))
+    save = lambda: (next(b for b in at.button if "테마 정보 저장" in b.label).click(), run(at))  # noqa: E731
+    save()
+    t = stored()
+    assert (t["price_per_person"], t["price_table"], t["price_unknown"]) == (26000, {"3": 69000}, False)
+    assert t["open_rule"] == {"days_before": 7, "time": "00:00"} and not t["open_rule_unknown"] and t["checked_at"]
+
+    at.button(key="back_main").click()   # 다시 읽어도 운영진이 넣은 값이 남고 비용이 나온다
+    run(at)
+    at.button(key="run_btn").click()
+    run(at)
+    plan = at.session_state["result"]["plans"][0]
+    assert plan["total_cost"] == 52000 and not plan["open_timeline"][0].get("rule_unknown")
+
+    at.button(key="open_admin").click()
+    run(at)
+    at.selectbox(key="catalog_store").set_value(sid)
+    run(at)
+    at.checkbox(key=f"ct_hidden_{k}").check()
+    save()
+    assert stored()["hidden"]
+    at = start("당일치기", view="pick")
+    at.text_input(key="pick_query").set_value("홍대유령")
+    run(at)
+    assert not has_button(at, f"find_add_{first['id']}")
+
+
+def test_admin_edits_store_info(data_dir: Path):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"] = "testpw"
+    admin(run(at))
+    at.selectbox(key="catalog_store").set_value("seoul_escape_daegu")
+    run(at)
+    at.text_input(key="cs_address_seoul_escape_daegu").set_value("대구 중구 새주소 1")
+    next(b for b in at.button if "매장 정보 저장" in b.label).click()
+    run(at)
+    store = next(s for s in storage.LocalStorage(data_dir).dataset()["stores"] if s["id"] == "seoul_escape_daegu")
+    assert store["address"] == "대구 중구 새주소 1" and store["lat"] is None and store["name"] == "서울이스케이프룸 대구 동성로점"
+
+
+def test_cost_is_unknown_only_when_every_price_is():
+    from ai import agent
+
+    make = lambda *p: {"total_cost": sum(p), "cost_breakdown": [{"total": x} for x in p]}  # noqa: E731
+    assert [agent.cost_text(make(*p)) for p in ((0, 0), (50000, 0), (50000, 26000))] == ["미확인", "50,000원 + α", "76,000원"]

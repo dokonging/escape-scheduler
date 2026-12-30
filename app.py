@@ -229,8 +229,7 @@ def open_timeline_html(items: list[dict], live: tuple = ()) -> str:
 def render_plan(plan: dict, ds: dict) -> None:
     """플랜 1개: 요약 → 날짜별 타임라인 → 예약 오픈 일정 → 비용·점수(접힘)."""
     players = plan.get("players", 2)
-    unknown = sum(1 for c in plan["cost_breakdown"] if not c["total"])
-    stats = [(f"💰 {players}인 비용", f"{plan['total_cost']:,}원" + (" + α" if unknown else "")), ("⏳ 총 대기", f"{plan['total_wait_min']:.0f}분")]
+    stats = [(f"💰 {players}인 비용", ai_agent.cost_text(plan)), ("⏳ 총 대기", f"{plan['total_wait_min']:.0f}분")]
     if plan["total_overlap_min"]:
         stats.append(("⚡ 필요한 패기", f"{plan['total_overlap_min']:.0f}분"))
     show_html(stats_html(stats))
@@ -300,6 +299,7 @@ def init_state() -> None:
     ss.setdefault("plan_no", 0)        # 몇 번째 계산 결과인지(지난 결과의 단추를 숨기는 데 쓴다)
     ss.setdefault("detail", None)      # 대화에서 자세히 펼친 플랜 번호
     ss.setdefault("base_plan", 0)      # 말로 고칠 때 기준이 되는 플랜(마지막으로 펼친 것)
+    ss.setdefault("recorded", set())   # 이번 접속에서 운영진 목록에 남긴 테마
     ss.setdefault("trip_busy", {})     # 날짜 화면에서 고치는 중인 비울 시간 {일차 번호: [[시작 분, 끝 분]]}
     ss.setdefault("manual", {})        # 직접 입력한 시간표 {매장 id: {테마 id: {...}}} (timetable.apply_manual 참고)
     ss.setdefault("manual_rows", {})   # 입력칸에 채울 값 {매장 id: [{"name","duration_min","genre","times"}]}
@@ -398,6 +398,8 @@ dataset = current_dataset(store_obj)
 stores_by_id = store_lookup(dataset)
 all_themes = dataset.get("themes", [])
 approved_themes = [t for t in all_themes if t.get("status", "approved") == "approved" or t["id"] in ss.temp_themes]
+hidden_ids = {t["id"] for t in approved_themes if t.get("hidden")}   # 운영진이 숨긴 테마
+approved_themes = [t for t in approved_themes if t["id"] not in hidden_ids]
 
 # st.rerun() 직전에 띄운 메시지는 사라지므로 다음 실행에서 한 번 보여준다
 if ss.get("flash"):
@@ -521,11 +523,28 @@ def saved_themes(store_id: str) -> list[dict]:
     return [t for t in approved_themes if t.get("store_id") == store_id]
 
 
+def record(sid: str, themes: list[dict]) -> None:
+    """처음 읽은 테마를 운영진 목록에 남긴다. 이용자가 막 등록한 매장은 승인 전이라 남기지 않는다."""
+    if sid in ss.temp_stores:
+        return
+    known = {t["id"] for t in all_themes} | ss.recorded
+    new = [t for t in timetable.to_record(themes) if t["id"] not in known]
+    if new:
+        ss.recorded |= {t["id"] for t in new}   # 저장에 실패해도 화면을 열 때마다 다시 시도하지 않는다
+        try:
+            store_obj.record_themes(new)
+        except Exception as exc:  # noqa: BLE001 - 목록에 못 남겨도 일정은 짤 수 있어야 한다
+            print(f"[app] 테마 목록 저장 실패: {type(exc).__name__}: {exc}")
+
+
 def load_many(store_ids: list[str], days: list[date] | None = None) -> dict[str, tuple[list[dict], list[str]]]:
     jobs = [(stores_by_id[sid], saved_themes(sid)) for sid in store_ids if sid in stores_by_id]
     days = days or trip_dates()
     out = timetable.load_stores(jobs, days, today_kst())
     for sid, (themes, errors) in out.items():
+        record(sid, themes)
+        themes = [t for t in themes if t["id"] not in hidden_ids]
+        out[sid] = (themes, errors)
         if ss.manual.get(sid):
             out[sid] = (timetable.apply_manual(stores_by_id[sid], themes, ss.manual[sid], [d.isoformat() for d in days]), errors)
     return out
@@ -1724,13 +1743,160 @@ def admin_view() -> None:
         if top2.button("로그아웃", key="admin_logout"):
             ss.admin_ok = False
             st.rerun()
-        t_review, t_area, t_data = st.tabs(["📨 제보 승인", "🗺️ 세부 지역", "📦 데이터 현황"])
+        t_review, t_catalog, t_area, t_data = st.tabs(["📨 제보 승인", "🏠 매장·테마", "🗺️ 세부 지역", "📦 데이터 현황"])
+        with t_catalog:
+            admin_catalog()
         with t_review:
             admin_review()
         with t_area:
             admin_areas()
         with t_data:
             admin_data()
+
+
+def read_price_table(text: str) -> tuple[dict[str, int], bool]:
+    """'2인 158,000 / 3인 195,000' → ({"2": 158000, "3": 195000}, 모두 읽었는지)"""
+    found = {}
+    pattern = r"(\d{1,2})\s?(?:인|명)\s?[:=]?\s?(\d{1,3}(?:,\d{3})+|\d{4,7})\s?원?"
+    for m in re.finditer(pattern, text or ""):
+        found[m.group(1)] = int(m.group(2).replace(",", ""))
+    return found, not re.sub(r"[\s,/·]", "", re.sub(pattern, "", text or ""))
+
+
+def missing_info(theme: dict) -> list[str]:
+    return [n for n, bad in (("가격", price_text(theme) == "가격 미확인"), ("오픈 시각", bool(theme.get("open_rule_unknown")))) if bad]
+
+
+def admin_catalog() -> None:
+    """한 번이라도 불러온 매장과 테마의 목록. 예약 페이지에 없는 가격과 오픈 시각 등을 운영진이 채운다."""
+    if not store_obj.can_review:
+        st.warning("저장하려면 `SUPABASE_SERVICE_KEY` secret 이 필요합니다.")
+    st.caption("이용자가 매장을 한 번 열면 그 테마가 여기에 쌓입니다. 예약 페이지에 없는 가격과 오픈 시각을 채워 주세요. 시간표, 소요시간, 장르는 예약 페이지에서 읽을 수 있으면 그 값을 먼저 씁니다.")
+    official = [t for t in store_obj.dataset().get("themes", []) if t.get("status", "approved") == "approved"]
+    by_store: dict[str, list[dict]] = {}
+    for t in official:
+        by_store.setdefault(t.get("store_id"), []).append(t)
+    stores = sorted((x for x in store_obj.dataset().get("stores", [])), key=lambda x: (x["id"] not in by_store, str(x.get("region")), str(x.get("name"))))
+    todo = {sid: sum(1 for t in items if missing_info(t) and not t.get("hidden")) for sid, items in by_store.items()}
+    show_html(stats_html([("🎫 테마", f"{len(official)}개"), ("✏️ 채울 테마", f"{sum(todo.values())}개")]))
+    if st.toggle("채울 것이 있는 매장만 보기", key="catalog_todo"):
+        stores = [x for x in stores if todo.get(x["id"])]
+    if not stores:
+        st.success("🎉 모두 채웠습니다.")
+        return
+    names = {x["id"]: f"{x.get('region') or '기타'} · {x['name']}" + (f" · 채울 테마 {todo[x['id']]}개" if todo.get(x["id"]) else "" if x["id"] in by_store else " · 아직 불러오지 않음") for x in stores}
+    if ss.get("catalog_store") not in names:
+        ss.catalog_store = next(iter(names))
+    sid = st.selectbox("매장", list(names), format_func=names.get, key="catalog_store")
+    store, themes = next(x for x in stores if x["id"] == sid), sorted(by_store.get(sid, []), key=lambda t: (bool(t.get("hidden")), str(t.get("name"))))
+    if timetable.is_live(store) and st.button("🔄 예약 페이지에서 새 테마 불러오기", key=f"catalog_load_{sid}"):
+        with st.spinner("🔄 예약 페이지를 읽는 중입니다"):
+            _, errors = load_many([sid], [today_kst() + timedelta(days=i) for i in (3, 7)]).get(sid, ([], []))
+        ss.flash = errors[0] if errors else "예약 페이지를 다시 읽었습니다."
+        st.rerun()
+    catalog_store_form(store)
+    if themes:
+        catalog_theme_form(store, themes)
+    else:
+        st.info("아직 불러온 테마가 없습니다.")
+
+
+def catalog_store_form(store: dict) -> None:
+    sid = store["id"]
+    with st.expander("🏠 매장 정보 고치기"):
+        with st.form(f"catalog_store_{sid}", border=False):
+            name = st.text_input("매장 이름", value=store.get("name") or "", key=f"cs_name_{sid}", max_chars=60)
+            address = st.text_input("주소", value=store.get("address") or "", key=f"cs_address_{sid}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
+            url = st.text_input("예약 페이지", value=store.get("booking_url") or "", key=f"cs_url_{sid}", max_chars=200)
+            if st.form_submit_button("💾 매장 정보 저장"):
+                if not name.strip() or (url.strip() and not re.match(r"https?://", url.strip())):
+                    st.warning("매장 이름을 적고, 예약 페이지는 https:// 로 시작하는 주소를 넣어 주세요.")
+                    return
+                try:
+                    store_obj.save_store_info(sid, {"name": name, "address": address, "booking_url": url})
+                except storage_mod.StorageError as exc:
+                    st.error(str(exc))
+                    return
+                ss.flash, ss.result = "매장 정보를 저장했습니다.", None
+                st.rerun()
+
+
+def catalog_theme_form(store: dict, themes: list[dict]) -> None:
+    sid = store["id"]
+    rules = {(t["open_rule"]["days_before"], t["open_rule"]["time"]) for t in themes if t.get("open_rule") and not t.get("open_rule_unknown")}
+    same = next(iter(rules)) if len(rules) == 1 else None
+    with st.form(f"catalog_themes_{sid}", border=False):
+        st.markdown("**⏰ 예약 오픈** · 이 매장 테마 모두에 적용")
+        with st.container(horizontal=True, key=f"daytime_open_{sid}"):
+            days = st.number_input("며칠 전", 0, 90, value=int(same[0]) if same else None, key=f"ct_days_{sid}")
+            clock = st.time_input("몇 시", value=time(*map(int, same[1].split(":"))) if same else None, step=300, key=f"ct_clock_{sid}")
+        st.caption("테마마다 오픈 시각이 달라 비워 두었습니다. 비워 두면 지금 값을 그대로 둡니다." if len(rules) > 1 else "모르면 비워 두세요.")
+        rows = []
+        for t in themes:
+            k = f"{sid}_{t['id']}"
+            lack = missing_info(t)
+            with st.container(border=True):
+                st.markdown(f"**{plain(t['name'])}**" + (" · 🙈 숨김" if t.get("hidden") else "") + (f" · ✏️ {', '.join(lack)} 미확인" if lack else ""))
+                price = st.number_input("1인 가격(원)", 0, 500000, value=int(t["price_per_person"]) if t.get("price_per_person") else None, step=1000, key=f"ct_price_{k}", placeholder="모르면 비워 두세요")
+                table = st.text_input("인원별 총액 (다를 때만)", value=", ".join(f"{n}인 {v:,}" for n, v in (t.get("price_table") or {}).items()), key=f"ct_table_{k}", placeholder="예: 2인 50,000 / 3인 69,000", max_chars=200)
+                with st.expander("시간표, 소요시간, 장르, 인원, 숨기기"):
+                    times = st.text_input("시작 시각", value=", ".join(t.get("time_slots") or []), key=f"ct_times_{k}", max_chars=300)
+                    minutes = st.number_input("소요시간(분)", 10, 300, value=int(t.get("duration_min") or 60), step=5, key=f"ct_min_{k}")
+                    genre = st.text_input("장르", value=t.get("genre") or "", key=f"ct_genre_{k}", max_chars=40)
+                    low = st.number_input("최소 인원", 1, 20, value=t.get("min_players"), key=f"ct_low_{k}")
+                    high = st.number_input("최대 인원", 1, 20, value=t.get("max_players"), key=f"ct_high_{k}")
+                    hidden = st.checkbox("🙈 이용자에게 숨기기 (없어진 테마 등)", value=bool(t.get("hidden")), key=f"ct_hidden_{k}")
+                    if t.get("checked_at"):
+                        st.caption(f"마지막 수정 {t['checked_at']}")
+            rows.append((t, {"price": price, "table": table, "times": times, "minutes": minutes, "genre": genre, "low": low, "high": high, "hidden": hidden}))
+        saved = st.form_submit_button("💾 테마 정보 저장", type="primary", width="stretch")
+    if not saved:
+        return
+    rule = {"days_before": int(days), "time": clock.strftime("%H:%M")} if days is not None and clock else None
+    if (days is None) != (clock is None):
+        st.warning("예약 오픈은 며칠 전인지와 몇 시인지를 모두 적어 주세요.")
+        return
+    changed = []
+    for t, v in rows:
+        new, problem = catalog_update(t, v, rule)
+        if problem:
+            st.warning(f"{plain(t['name'])}: {problem}")
+            return
+        if new != t:
+            changed.append({**new, "checked_at": today_kst().isoformat(), "store": store})
+    try:
+        for t in changed:
+            store_obj.upsert_theme(t)
+    except storage_mod.StorageError as exc:
+        st.error(str(exc))
+        return
+    ss.flash, ss.result = f"테마 {len(changed)}개를 저장했습니다." if changed else "바뀐 내용이 없습니다.", None
+    st.rerun()
+
+
+def catalog_update(theme: dict, v: dict, rule: dict | None) -> tuple[dict, str | None]:
+    """운영진이 적은 값을 검사해 테마에 반영한다. (새 테마, 문제가 있으면 이유)"""
+    table, ok = read_price_table(v["table"])
+    if not ok:
+        return theme, "인원별 총액은 '2인 50,000 / 3인 69,000'처럼 적어 주세요."
+    same = v["times"] == ", ".join(theme.get("time_slots") or [])
+    times, bad = (theme.get("time_slots") or [], []) if same else timetable.read_times(v["times"])
+    if bad or not (times or same):
+        return theme, "시작 시각은 '10:30, 12:00'처럼 적어 주세요."
+    if v["low"] and v["high"] and v["low"] > v["high"]:
+        return theme, "최소 인원이 최대 인원보다 많습니다."
+    new = dict(theme)
+    values = {"price_per_person": int(v["price"]) if v["price"] else None, "price_table": table or None, "time_slots": times, "duration_min": int(v["minutes"]), "genre": v["genre"].strip() or None, "min_players": v["low"], "max_players": v["high"], "hidden": v["hidden"] or None}
+    for key, value in values.items():
+        if (theme.get(key) or None) != (value or None):
+            new[key] = value
+    if any(new.get(k) != theme.get(k) for k in ("price_per_person", "price_table")):   # 가격을 고치면 옛 안내는 맞지 않는다
+        new["price_note"] = None
+        new.pop("prepay_price_per_person", None)
+        new["price_unknown"] = not (new.get("price_per_person") or new.get("price_table"))
+    if rule and (rule != theme.get("open_rule") or theme.get("open_rule_unknown")):
+        new["open_rule"], new["open_rule_unknown"] = rule, False
+    return new, None
 
 
 def admin_areas() -> None:
@@ -1795,7 +1961,7 @@ def admin_data() -> None:
         hide_index=True,
         width="stretch",
     )
-    st.caption(f"가격까지 확인된 테마는 {len(official)}개입니다. 나머지 테마는 매장 예약 페이지에서 그때그때 불러옵니다.")
+    st.caption(f"목록에 있는 테마 {len(official)}개 가운데 가격까지 확인된 테마는 {sum(1 for t in official if price_text(t) != '가격 미확인')}개입니다.")
 
     st.markdown("#### 📨 제보 내역")
     if not submissions_all:

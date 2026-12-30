@@ -52,6 +52,14 @@ def read_secrets(secrets: Mapping[str, Any] | None = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 테마 dict ↔ Supabase row 매핑 (schema.sql 의 themes 테이블과 1:1)
 # ---------------------------------------------------------------------------
+def whole(value: Any) -> int | None:
+    """표의 칸이 정수라서 3.5 같은 값은 반올림해 넣고, 원래 값은 extra 에 둔다."""
+    return None if value is None else int(float(value) + 0.5)
+
+
+EXTRA_KEYS = ("store_address", "store_lat", "store_lng", "checked_at", "difficulty", "fear_level")
+
+
 def theme_to_row(theme: Mapping[str, Any]) -> dict[str, Any]:
     rule = theme.get("open_rule") or {}
     store = theme.get("store") if isinstance(theme.get("store"), Mapping) else {}
@@ -74,8 +82,8 @@ def theme_to_row(theme: Mapping[str, Any]) -> dict[str, Any]:
         "open_time": str(rule.get("time", "00:00")),
         "booking_url": theme.get("booking_url"),
         "note": theme.get("note"),
-        "difficulty": theme.get("difficulty"),
-        "fear_level": theme.get("fear_level"),
+        "difficulty": whole(theme.get("difficulty")),
+        "fear_level": whole(theme.get("fear_level")),
         "tight": bool(theme.get("tight", False)),
         "status": theme.get("status", "approved"),
         "source": theme.get("source"),
@@ -88,6 +96,10 @@ def theme_to_row(theme: Mapping[str, Any]) -> dict[str, Any]:
         "store_lng": theme.get("store_lng"),
         "price_unknown": bool(theme.get("price_unknown")),
         "open_rule_unknown": bool(theme.get("open_rule_unknown")),
+        "hidden": bool(theme.get("hidden")),
+        "checked_at": theme.get("checked_at"),
+        "difficulty": theme.get("difficulty"),
+        "fear_level": theme.get("fear_level"),
     }
     return row
 
@@ -109,7 +121,7 @@ def row_to_theme(row: Mapping[str, Any]) -> dict[str, Any]:
         "price_table": row.get("price_table"),
         "price_note": row.get("price_note"),
         "time_slots": list(row.get("time_slots") or []),
-        "open_rule": {"days_before": row.get("open_days_before") or 14, "time": row.get("open_time") or "00:00"},
+        "open_rule": {"days_before": row["open_days_before"] if row.get("open_days_before") is not None else 14, "time": row.get("open_time") or "00:00"},
         "booking_url": row.get("booking_url"),
         "note": row.get("note"),
         "difficulty": row.get("difficulty"),
@@ -124,10 +136,10 @@ def row_to_theme(row: Mapping[str, Any]) -> dict[str, Any]:
         theme.pop("price_table")
     if extra.get("store"):
         theme["store"] = extra["store"]
-    for k in ("price_unknown", "open_rule_unknown"):
+    for k in ("price_unknown", "open_rule_unknown", "hidden"):
         if extra.get(k):
             theme[k] = True
-    for k in ("store_address", "store_lat", "store_lng"):
+    for k in EXTRA_KEYS:
         if extra.get(k) is not None:
             theme[k] = extra[k]
     return theme
@@ -151,6 +163,23 @@ SETTINGS_ID = "00000000-0000-4000-8000-000000000001"
 def with_areas(stores: list[dict[str, Any]], areas: Mapping[str, Any]) -> list[dict[str, Any]]:
     """매장 목록에 운영진이 정한 세부 지역을 입힌다."""
     return [{**s, "area": areas[s["id"]] or None} if s.get("id") in areas else s for s in stores]
+
+
+STORE_FIELDS = ("name", "address", "booking_url")
+
+
+def with_store_info(stores: list[dict[str, Any]], info: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """운영진이 고친 매장 이름·주소·예약 페이지를 입힌다. 주소가 바뀌면 옛 좌표는 버린다."""
+    out = []
+    for s in stores:
+        new = {k: v for k, v in (info.get(s.get("id")) or {}).items() if k in STORE_FIELDS and v}
+        moved = new.get("address") and new["address"] != s.get("address")
+        out.append({**s, **new, **({"lat": None, "lng": None} if moved else {})})
+    return out
+
+
+def clean_store_info(info: Mapping[str, Any]) -> dict[str, str]:
+    return {k: re.sub(r"\s+", " ", str(info.get(k) or "")).strip()[:200] for k in STORE_FIELDS if k in info}
 
 
 def clean_areas(areas: Mapping[str, Any]) -> dict[str, str]:
@@ -190,6 +219,14 @@ class BaseStorage:
         """{매장 id: 세부 지역} 전체를 저장한다."""
         raise NotImplementedError
 
+    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:  # pragma: no cover
+        """매장 이름·주소·예약 페이지를 고친다."""
+        raise NotImplementedError
+
+    def record_themes(self, themes: list[Mapping[str, Any]]) -> int:  # pragma: no cover
+        """예약 페이지에서 처음 읽은 테마를 목록에 남긴다. 이미 있는 테마는 건드리지 않는다. 남긴 개수를 돌려준다."""
+        raise NotImplementedError
+
     # --- 이동시간 캐시(travel_cache) ----------------------------------------
     def get_travel_cache(self, origin_key: str, dest_key: str, mode: str) -> dict[str, Any] | None:  # pragma: no cover
         raise NotImplementedError
@@ -227,6 +264,11 @@ class LocalStorage(BaseStorage):
             self._areas = clean_areas(json.loads(self.areas_path.read_text(encoding="utf-8")))
         except (OSError, ValueError, AttributeError):
             self._areas = {}
+        self.store_info_path = self.data_dir / "store_info.json"
+        try:
+            self._store_info = dict(json.loads(self.store_info_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            self._store_info = {}
         with self._lock:
             self._dataset: dict[str, Any] = json.loads(self.themes_path.read_text(encoding="utf-8"))
             self._submissions: list[dict[str, Any]] = self._load_submissions()
@@ -258,13 +300,26 @@ class LocalStorage(BaseStorage):
     def dataset(self) -> dict[str, Any]:
         with self._lock:
             data = copy.deepcopy(self._dataset)
-            data["stores"] = with_areas(data.get("stores") or [], self._areas)
+            data["stores"] = with_store_info(with_areas(data.get("stores") or [], self._areas), self._store_info)
             return data
 
     def save_areas(self, areas: Mapping[str, Any]) -> None:
         with self._lock:
             self._areas = {**self._areas, **clean_areas(areas)}
             self._write_json(self.areas_path, self._areas)
+
+    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._store_info = {**self._store_info, store_id: clean_store_info(info)}
+            self._write_json(self.store_info_path, self._store_info)
+
+    def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
+        with self._lock:
+            known = {t.get("id") for t in self._dataset.get("themes") or []}
+            new = [t for t in themes if t["id"] not in known]
+            for t in new:
+                self.upsert_theme(t)
+        return len(new)
 
     def list_submissions(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -477,29 +532,52 @@ class SupabaseStorage(BaseStorage):
                         }
                     )
                     known.add(sid)
-            data["stores"] = with_areas(stores, self._fetch_areas())
+            settings = self._fetch_settings()
+            data["stores"] = with_store_info(with_areas(stores, clean_areas(settings.get("areas") or {})), settings.get("stores") or {})
             self._cache["dataset"] = data
             self._cache_at = _t.monotonic()
             return copy.deepcopy(data)
 
-    def _fetch_areas(self) -> dict[str, str]:
-        if self.fallback_reason:   # 이미 연결에 실패했으면 다시 기다리지 않는다
+    def _fetch_settings(self, strict: bool = False) -> dict[str, Any]:
+        """운영진 설정 {"areas": {...}, "stores": {...}}. strict 면 실패를 숨기지 않는다(덮어써서 잃지 않게)."""
+        if self.fallback_reason and not strict:   # 이미 연결에 실패했으면 다시 기다리지 않는다
             return {}
         try:
             res = self._client.table("submissions").select("payload").eq("id", SETTINGS_ID).eq("status", "approved").limit(1).execute()
             rows = getattr(res, "data", None) or []
-            return clean_areas(((rows[0].get("payload") or {}).get("areas") or {}) if rows else {})
-        except Exception as exc:  # noqa: BLE001 - 세부 지역이 없어도 앱은 동작한다
-            print(f"[storage] 세부 지역 조회 실패: {type(exc).__name__}")
+            return dict(rows[0].get("payload") or {}) if rows else {}
+        except Exception as exc:  # noqa: BLE001 - 설정이 없어도 앱은 동작한다
+            print(f"[storage] 운영진 설정 조회 실패: {type(exc).__name__}")
+            if strict:
+                raise StorageError("저장된 설정을 읽지 못해 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.") from exc
             return {}
 
-    def save_areas(self, areas: Mapping[str, Any]) -> None:
-        row = {"id": SETTINGS_ID, "status": "approved", "payload": {"type": "settings", "areas": {**self._fetch_areas(), **clean_areas(areas)}}, "source_url": "", "reviewed_at": now_iso()}
+    def _save_settings(self, change: Any) -> None:
+        payload = {"areas": {}, "stores": {}, **self._fetch_settings(strict=True), "type": "settings"}
+        change(payload)
+        row = {"id": SETTINGS_ID, "status": "approved", "payload": payload, "source_url": "", "reviewed_at": now_iso()}
         try:
             self._writer().table("submissions").upsert(row).execute()
         except Exception as exc:  # noqa: BLE001
-            raise StorageError(f"세부 지역 저장에 실패했습니다. SUPABASE_SERVICE_KEY 가 필요합니다. ({exc})") from exc
+            raise StorageError(f"설정 저장에 실패했습니다. SUPABASE_SERVICE_KEY 가 필요합니다. ({exc})") from exc
         self._invalidate_cache()
+
+    def save_areas(self, areas: Mapping[str, Any]) -> None:
+        self._save_settings(lambda p: p.update(areas={**p["areas"], **clean_areas(areas)}))
+
+    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
+        self._save_settings(lambda p: p.update(stores={**p["stores"], store_id: clean_store_info(info)}))
+
+    def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
+        if not self.can_review or self.fallback_reason:   # 목록에 쓰려면 service key 가 필요하다
+            return 0
+        known = {t["id"] for t in self.dataset()["themes"]}
+        rows = [theme_to_row({**t, "status": "approved"}) for t in themes if t["id"] not in known]
+        if rows:
+            # 다른 접속이나 운영진이 먼저 넣었으면 그 값을 그대로 둔다
+            self._writer().table("themes").upsert(rows, on_conflict="id", ignore_duplicates=True).execute()
+            self._invalidate_cache()
+        return len(rows)
 
     def list_submissions(self, status: str | None = None) -> list[dict[str, Any]]:
         q = self._client.table("submissions").select("*").neq("id", SETTINGS_ID).order("created_at", desc=True)

@@ -349,6 +349,12 @@ def blank_theme(store: dict[str, Any], name: str, open_rule: dict[str, Any] | No
     }
 
 
+def to_record(themes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """예약 페이지에서 실제로 읽은 테마만, 날짜별 값은 빼고 목록에 남길 모양으로 바꾼다."""
+    read = [t for t in themes if t.get("time_slots") and any(v.get("kind") in ("live", "reference") for v in (t.get("slot_source") or {}).values())]
+    return [{k: v for k, v in t.items() if k not in ("time_slots_by_date", "slot_source", "intro")} for t in read]
+
+
 def is_live(store: dict[str, Any]) -> bool:
     """예약 페이지에서 시간표를 자동으로 읽을 수 있는 매장인지."""
     return (store.get("sync") or {}).get("kind") == "eve"
@@ -404,6 +410,7 @@ def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: di
     by_name = {_norm(t["name"]): t for t in saved}
     known_rule = next((t["open_rule"] for t in saved if t.get("open_rule") and not t.get("open_rule_unknown")), None)
     merged: dict[str, dict[str, Any]] = {}
+    every: dict[str, set[str]] = {}   # 마감된 시각까지 모두
     for d, day in live.items():
         for item in day["themes"]:
             key = _norm(item["name"])
@@ -417,13 +424,13 @@ def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: di
                     if item.get(field) is not None:
                         theme[field] = item[field]
                 theme.update(store_id=store["id"], store_name=store["name"], region=store.get("region"), booking_url=store.get("booking_url") or "", store=dict(store))
-                theme["time_slots_by_date"], theme["slot_source"] = {}, {}
+                theme["time_slots_by_date"], theme["slot_source"], every[key] = {}, {}, set()
                 merged[key] = theme
             theme["time_slots_by_date"][d] = usable_slots(day, item)
+            every[key].update(x["time"] for x in item["slots"])
             theme["slot_source"][d] = {"kind": day["kind"], "source_date": day["source_date"]}
-    for theme in merged.values():
-        every = sorted({s for v in theme["time_slots_by_date"].values() for s in v})
-        theme["time_slots"] = theme.get("time_slots") or every
+    for key, theme in merged.items():
+        theme["time_slots"] = theme.get("time_slots") or sorted(every[key])
         for d in results:
             if d not in theme["time_slots_by_date"]:
                 # 그날 페이지는 읽었는데 테마가 없으면 운영하지 않는 날, 조회 실패면 저장된 시간표

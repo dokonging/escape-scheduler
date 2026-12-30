@@ -69,6 +69,14 @@ EXPLAIN_FAIL = "앱이 방금 계산했지만 맞는 일정이 없었고, 이유
 # ---------------------------------------------------------------------------
 # 엔진 결과 → AI 와 사용자가 읽을 요약 (값은 모두 엔진이 만든 것)
 # ---------------------------------------------------------------------------
+def cost_text(plan: dict[str, Any]) -> str:
+    """'50,000원', 일부만 알면 '50,000원 + α', 하나도 모르면 '미확인'"""
+    prices = [c["total"] for c in plan.get("cost_breakdown") or []]
+    if not any(prices):
+        return "미확인"
+    return f"{plan['total_cost']:,}원" + ("" if all(prices) else " + α")
+
+
 def summarize(result: dict[str, Any] | None) -> dict[str, Any]:
     if not result:
         return {"status": "아직 계산하지 않음"}
@@ -87,7 +95,7 @@ def summarize(result: dict[str, Any] | None) -> dict[str, Any]:
             for b in day["themes"]:
                 no += 1
                 themes.append({"no": no, "id": b["theme_id"], "name": with_store(b["name"], b["store_name"]), "date": day["date"], "day": engine.date_label_ko(day["date"]), "start": b["start_label"], "end": b["end_label"], "wait": f"{b['wait_before_min'] or 0:.0f}분", "need_early": f"{b.get('need_early') or 0}분"})
-        plans.append({"plan": plan["label"], "themes": themes, "total_wait": f"{plan['total_wait_min']:.0f}분", "total_cost": f"{plan['total_cost']:,}원", "moves": [f"{travel.MODE_NAMES.get(m['mode'], '이동')} {m['minutes']:.0f}분" for m in plan.get("moves") or []], "shortest_rest_when_moving": f"{plan['min_move_rest_min']:.0f}분" if plan.get("min_move_rest_min") is not None else None, "day_ends": [f"{engine.date_label_ko(d['date'])} {d['end']}" for d in plan["days"] if d["themes"]], "violations": plan.get("_violations") or []})
+        plans.append({"plan": plan["label"], "themes": themes, "total_wait": f"{plan['total_wait_min']:.0f}분", "total_cost": cost_text(plan), "moves": [f"{travel.MODE_NAMES.get(m['mode'], '이동')} {m['minutes']:.0f}분" for m in plan.get("moves") or []], "shortest_rest_when_moving": f"{plan['min_move_rest_min']:.0f}분" if plan.get("min_move_rest_min") is not None else None, "day_ends": [f"{engine.date_label_ko(d['date'])} {d['end']}" for d in plan["days"] if d["themes"]], "violations": plan.get("_violations") or []})
     return {"status": "계산 완료", "plans": plans, "warnings": [str(w) for w in result.get("warnings") or []]}
 
 
