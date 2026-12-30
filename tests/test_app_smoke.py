@@ -366,16 +366,23 @@ def test_admin_sets_areas_and_visitors_see_them(data_dir: Path):
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
     admin(run(at))
-    assert any("검토 대기" in m.value for m in at.markdown)
+    assert any("검토 대기" in m.value for m in at.markdown) and not at.dataframe   # 현황은 숫자만
     at.selectbox(key="area_region").set_value("서울")
     run(at)
-    next(b for b in at.button if "세부 지역 저장" in b.label).click()
+    next(b for b in at.button if "매장 세부 지역 저장" in b.label).click()
     run(at)
     saved = json.loads((data_dir / "areas.json").read_text(encoding="utf-8"))
     assert saved["seoul_escape_hongdae"] == "홍대" and "plus_escape" not in saved
-    # 목록에 없는 이름을 새로 적는 것은 테스트 도구가 지원하지 않아 저장소로 넣는다
-    storage.LocalStorage(data_dir).save_areas({"seoul_escape_hongdae": "건대"})
-    streamlit.cache_resource.clear()
+    at.text_input(key="region_areas_서울").set_value("건대")
+    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    run(at)
+    assert any("매장이 쓰고 있는" in w.value for w in at.warning)          # 쓰는 중인 이름은 뺄 수 없다
+    at.text_input(key="region_areas_서울").set_value("홍대, 건대")
+    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    run(at)
+    at.selectbox(key="area_seoul_escape_hongdae").set_value("건대")
+    next(b for b in at.button if "매장 세부 지역 저장" in b.label).click()
+    run(at)
     at = start(view="pick")
     at.session_state["region"], at.session_state["area"] = "서울", "건대"
     run(at)
@@ -533,7 +540,7 @@ def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatc
     assert any("비용 미확인" in html for _, html in bubbles(at)) and not any("0원" in html for _, html in bubbles(at))
 
     admin(at)
-    at.selectbox(key="catalog_store").set_value(sid)
+    at.button(key=f"cat_{sid}").click()
     run(at)
     k = f"{sid}_{first['id']}"
     at.number_input(key=f"ct_price_{k}").set_value(26000)
@@ -555,8 +562,6 @@ def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatc
 
     at.button(key="open_admin").click()
     run(at)
-    at.selectbox(key="catalog_store").set_value(sid)
-    run(at)
     at.checkbox(key=f"ct_hidden_{k}").check()
     save()
     assert stored()["hidden"]
@@ -570,7 +575,10 @@ def test_admin_edits_store_info(data_dir: Path):
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
     admin(run(at))
-    at.selectbox(key="catalog_store").set_value("seoul_escape_daegu")
+    at.text_input(key="catalog_query").set_value("동성로 접견")   # 테마 이름으로도 찾는다
+    run(at)
+    assert [b.key for b in at.button if b.key and b.key.startswith("cat_")] == ["cat_seoul_escape_daegu"] and not any("cs_name" in (t.key or "") for t in at.text_input)
+    at.button(key="cat_seoul_escape_daegu").click()
     run(at)
     at.text_input(key="cs_address_seoul_escape_daegu").set_value("대구 중구 새주소 1")
     next(b for b in at.button if "매장 정보 저장" in b.label).click()
@@ -584,3 +592,69 @@ def test_cost_is_unknown_only_when_every_price_is():
 
     make = lambda *p: {"total_cost": sum(p), "cost_breakdown": [{"total": x} for x in p]}  # noqa: E731
     assert [agent.cost_text(make(*p)) for p in ((0, 0), (50000, 0), (50000, 26000))] == ["미확인", "50,000원 + α", "76,000원"]
+
+
+HIT = {"id": "77", "name": "비밀의 방 인천점", "category": "가정,생활 > 여가시설 > 방탈출카페", "address": "인천 부평구 1", "phone": "", "place_url": "http://place.map.kakao.com/77", "lat": 37.5, "lng": 126.7}
+
+
+def test_admin_registers_region_and_store_from_kakao(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    import api_clients
+
+    asked = []
+    monkeypatch.setattr(api_clients.KakaoLocalClient, "find_escape_rooms", lambda self, where, pages=3: asked.append(where) or [dict(HIT), {**HIT, "id": "78", "name": "플러스 이스케이프"}])
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"], at.secrets["KAKAO_REST_API_KEY"] = "testpw", "k"
+    admin(run(at))
+    at.text_input(key="region_new_name").set_value("인천")
+    next(b for b in at.button if b.label == "지역 등록").click()
+    run(at)
+    assert at.session_state["area_region"] == "인천"
+    at.text_input(key="region_areas_인천").set_value("부평, 구월")
+    next(b for b in at.button if b.label == "💾 세부 지역 저장").click()
+    run(at)
+    at.session_state["place_area_인천"] = "부평"
+    run(at)
+    at.button(key="place_find").click()
+    run(at)
+    assert asked == ["인천 부평"] and has_button(at, "place_link_78")     # 이름이 같은 매장은 새로 등록하지 않고 연결한다
+    at.button(key="place_add_77").click()
+    run(at)
+    assert at.text_input(key="rp_name_k77").value == "" and at.selectbox(key="rp_area_k77").value == "부평"   # 카카오 이름을 미리 채우지 않는다
+    at.text_input(key="rp_name_k77").set_value("비밀의방 인천")
+    run(at)
+    at.button(key="rp_save_k77").click()
+    run(at)
+    raw = (data_dir / "themes.json").read_text(encoding="utf-8")
+    store = next(x for x in json.loads(raw)["stores"] if x.get("kakao_id") == "77")
+    assert (store["name"], store["region"], store["area"], store["address"], store["lat"]) == ("비밀의방 인천", "인천", "부평", None, None)
+    assert "부평구 1" not in raw and has_button(at, f"cat_{store['id']}") and not has_button(at, "place_add_77")   # 검색 결과의 주소는 남지 않는다
+    at.button(key="place_link_78").click()
+    run(at)
+    assert json.loads((data_dir / "store_info.json").read_text(encoding="utf-8"))["plus_escape"]["kakao_id"] == "78"
+
+
+def test_link_only_submission_can_be_registered(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    found = {"kind": "eve", "name": "새방탈출", "base": "https://new.example", "url": "https://new.example/reservation", "branch": None, "branches": [{"id": "3", "name": "대구점"}, {"id": "4", "name": "부산점"}]}
+    monkeypatch.setattr(timetable, "inspect_url", lambda url: dict(found))
+    storage.LocalStorage(data_dir).add_submission({"type": "store", "name": "https://new.example", "store_name": "x", "themes": []}, source_url="https://new.example")
+    streamlit.cache_resource.clear()
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"] = "testpw"
+    admin(run(at))
+    sid = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["id"]
+    k = f"s{sid}"
+    assert at.text_input(key=f"rp_url_{k}").value == "https://new.example" and at.text_input(key=f"rp_name_{k}").value == ""
+    at.text_input(key=f"rp_name_{k}").set_value("새방탈출 부산")
+    at.selectbox(key=f"rp_region_{k}").set_value("부산")
+    run(at)
+    at.button(key=f"rp_save_{k}").click()
+    run(at)
+    assert any("지점이 여러 곳" in i.value for i in at.info)
+    at.selectbox(key=f"rp_branch_{k}").select_index(1)
+    run(at)
+    at.button(key=f"rp_save_{k}").click()
+    run(at)
+    data = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))
+    store = next(x for x in data["stores"] if x["name"] == "새방탈출 부산")
+    assert store["sync"] == {"kind": "eve", "base": "https://new.example", "branch": "4"} and any(t["store_id"] == store["id"] for t in data["themes"])
+    assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["status"] == "approved"

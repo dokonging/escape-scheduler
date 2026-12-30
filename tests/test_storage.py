@@ -256,6 +256,12 @@ def test_supabase_settings_keep_each_other():
     assert db["settings"]["areas"] == {"seoul_escape_hongdae": "홍대", "plus_escape": "동구"} and db["settings"]["stores"]["plus_escape"]["address"] == "새 주소"
     store = next(s for s in st.dataset()["stores"] if s["id"] == "plus_escape")
     assert store["name"] == "플러스" and store["booking_url"].startswith("https://")   # 비워 둔 칸은 원래 값을 쓴다
+    st.save_store_info("plus_escape", {"kakao_id": "1"})
+    st.add_store({"id": "store_new", "name": "새 매장", "region": "인천"})
+    st.save_regions({"인천": ["부평", "부평", " "]})
+    data = st.dataset()
+    assert db["settings"]["stores"]["plus_escape"]["name"] == "플러스" and data["regions"] == {"인천": ["부평"]} and db["settings"]["areas"]
+    assert any(x["id"] == "store_new" for x in data["stores"])
     db["down"], before = True, len(db["writes"])
     with pytest.raises(storage.StorageError):   # 지금 값을 못 읽었으면 덮어쓰지 않는다
         st.save_areas({"x": "y"})

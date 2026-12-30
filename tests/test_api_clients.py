@@ -41,7 +41,12 @@ class FakeSession:
 
 
 def _dataset() -> dict:
-    return json.loads((ROOT / "data" / "themes.json").read_text(encoding="utf-8"))
+    """시드 데이터. 좌표는 저장하지 않으므로 시험용 좌표를 넣는다."""
+    ds = json.loads((ROOT / "data" / "themes.json").read_text(encoding="utf-8"))
+    coords = {"seoul_escape_daegu": (35.868, 128.598), "earth_escape_daegu": (35.868, 128.594)}
+    for s in ds["stores"]:
+        s["lat"], s["lng"] = coords.get(s["id"], (None, None))
+    return ds
 
 
 # ---------------------------------------------------------------------------
@@ -293,3 +298,17 @@ def test_kakao_route_failure_falls_back_and_stops():
     assert resolver.lookup(A, B, "transit")[1]["source"] == "haversine_estimate" and not client.stopped   # 경로가 없으면 추정
     assert resolver.lookup(A, B, "walk")[1]["source"] == "haversine_estimate" and client.stopped           # 한도 초과면 더 부르지 않는다
     assert resolver.lookup(A, {**B, "id": "c", "address": "다"}, "walk")[1]["estimated"] and len(session.calls) == 2
+
+
+def test_escape_rooms_are_found_and_matched_by_place_id():
+    doc = lambda i, name, category="여가시설 > 방탈출카페": {"id": str(i), "place_name": name, "category_name": category, "address_name": "주소", "x": "127.0", "y": str(37 + i / 100), "place_url": f"http://place.map.kakao.com/{i}"}  # noqa: E731
+    pages = {1: [doc(i, f"매장{i}") for i in range(14)] + [doc(99, "보드게임카페", "여가시설 > 보드카페")], 2: [doc(20, "마지막")]}
+
+    class Session:
+        def get(self, url, params=None, headers=None, timeout=None):
+            return type("Res", (), {"status_code": 200, "json": lambda _s: {"documents": pages.get(params.get("page", 1), [])}})()
+
+    client = api_clients.KakaoLocalClient("k", session=Session())
+    names = [h["name"] for h in client.find_escape_rooms("서울 홍대")]
+    assert len(names) == 15 and "마지막" in names and "보드게임카페" not in names
+    assert client.geocode_store({"name": "내가 적은 이름", "kakao_id": "5"})["lat"] == 37.05   # 이름이 달라도 장소 번호로 찾는다

@@ -113,8 +113,8 @@ class KakaoLocalClient:
             )
         return out
 
-    def search_keyword(self, query: str, x: float | None = None, y: float | None = None, radius: int | None = None, size: int = 5) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"query": query, "size": size}
+    def search_keyword(self, query: str, x: float | None = None, y: float | None = None, radius: int | None = None, size: int = 5, page: int = 1) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"query": query, "size": size, **({"page": page} if page > 1 else {})}
         if x is not None and y is not None:
             params.update({"x": x, "y": y, "sort": "distance"})
             if radius:
@@ -124,6 +124,8 @@ class KakaoLocalClient:
         for doc in data.get("documents", []):
             out.append(
                 {
+                    "id": str(doc.get("id") or ""),
+                    "category": doc.get("category_name") or "",
                     "name": doc.get("place_name"),
                     "address": doc.get("road_address_name") or doc.get("address_name"),
                     "address_name": doc.get("address_name"),
@@ -136,8 +138,27 @@ class KakaoLocalClient:
             )
         return out
 
+    def find_escape_rooms(self, place: str, pages: int = 3) -> list[dict[str, Any]]:
+        """'서울 홍대' 근처의 방탈출 매장. 결과는 화면에 보여 주기만 하고 저장하지 않는다(장소 ID 와 링크만 저장 가능)."""
+        found: dict[str, dict[str, Any]] = {}
+        for page in range(1, pages + 1):
+            hits = self.search_keyword(f"{place} 방탈출", size=15, page=page)
+            new = [h for h in hits if h["id"] not in found]
+            for h in new:
+                found[h["id"]] = h
+            if len(hits) < 15 or not new:
+                break
+        return [h for h in found.values() if "방탈출" in h["category"] or "방탈출" in str(h["name"]) or "이스케이프" in str(h["name"])]
+
     def geocode_store(self, store: Mapping[str, Any]) -> dict[str, Any] | None:
-        """매장 주소 → 좌표. 실패하면 매장명으로 키워드 검색."""
+        """매장의 카카오 장소 ID → 주소 → 이름 순서로 좌표를 찾는다."""
+        if store.get("kakao_id"):
+            try:
+                hit = next((h for h in self.search_keyword(str(store.get("name")), size=15) if h["id"] == str(store["kakao_id"])), None)
+                if hit:
+                    return hit
+            except KakaoApiError:
+                pass
         address = store.get("address")
         if address:
             try:

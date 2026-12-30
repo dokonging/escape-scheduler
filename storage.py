@@ -165,21 +165,31 @@ def with_areas(stores: list[dict[str, Any]], areas: Mapping[str, Any]) -> list[d
     return [{**s, "area": areas[s["id"]] or None} if s.get("id") in areas else s for s in stores]
 
 
-STORE_FIELDS = ("name", "address", "booking_url")
+# kakao_id·kakao_url 은 카카오가 저장을 허용한 값이다(장소 ID 와 카카오맵 링크). 검색 결과의 이름·주소·좌표는 저장하지 않는다
+STORE_FIELDS = ("name", "address", "booking_url", "region", "kakao_id", "kakao_url")
 
 
 def with_store_info(stores: list[dict[str, Any]], info: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """운영진이 고친 매장 이름·주소·예약 페이지를 입힌다. 주소가 바뀌면 옛 좌표는 버린다."""
+    """운영진이 고친 매장 정보를 입힌다. 주소가 바뀌면 옛 좌표는 버린다."""
     out = []
     for s in stores:
-        new = {k: v for k, v in (info.get(s.get("id")) or {}).items() if k in STORE_FIELDS and v}
+        new = {k: v for k, v in (info.get(s.get("id")) or {}).items() if k in (*STORE_FIELDS, "sync") and v}
         moved = new.get("address") and new["address"] != s.get("address")
         out.append({**s, **new, **({"lat": None, "lng": None} if moved else {})})
     return out
 
 
-def clean_store_info(info: Mapping[str, Any]) -> dict[str, str]:
-    return {k: re.sub(r"\s+", " ", str(info.get(k) or "")).strip()[:200] for k in STORE_FIELDS if k in info}
+def clean_store_info(info: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {k: re.sub(r"\s+", " ", str(info.get(k) or "")).strip()[:200] for k in STORE_FIELDS if k in info}
+    if isinstance(info.get("sync"), Mapping):   # {"kind": "eve", ...} 또는 자동 조회를 끄는 {"kind": "none"}
+        out["sync"] = dict(info["sync"])
+    return out
+
+
+def clean_regions(regions: Mapping[str, Any]) -> dict[str, list[str]]:
+    """{지역: [세부 지역, ...]}"""
+    name = lambda v: re.sub(r"\s+", " ", str(v or "")).strip()[:20]  # noqa: E731
+    return {name(k): list(dict.fromkeys(name(a) for a in v if name(a)))[:40] for k, v in regions.items() if name(k)}
 
 
 def clean_areas(areas: Mapping[str, Any]) -> dict[str, str]:
@@ -221,6 +231,14 @@ class BaseStorage:
 
     def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:  # pragma: no cover
         """매장 이름·주소·예약 페이지를 고친다."""
+        raise NotImplementedError
+
+    def save_regions(self, regions: Mapping[str, Any]) -> None:  # pragma: no cover
+        """운영진이 정한 지역 분류 {지역: [세부 지역]} 전체를 저장한다."""
+        raise NotImplementedError
+
+    def add_store(self, store: Mapping[str, Any]) -> None:  # pragma: no cover
+        """테마가 아직 없는 매장도 목록에 등록한다."""
         raise NotImplementedError
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:  # pragma: no cover
@@ -269,6 +287,11 @@ class LocalStorage(BaseStorage):
             self._store_info = dict(json.loads(self.store_info_path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
             self._store_info = {}
+        self.regions_path = self.data_dir / "regions.json"
+        try:
+            self._regions = clean_regions(json.loads(self.regions_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, AttributeError, TypeError):
+            self._regions = {}
         with self._lock:
             self._dataset: dict[str, Any] = json.loads(self.themes_path.read_text(encoding="utf-8"))
             self._submissions: list[dict[str, Any]] = self._load_submissions()
@@ -301,6 +324,7 @@ class LocalStorage(BaseStorage):
         with self._lock:
             data = copy.deepcopy(self._dataset)
             data["stores"] = with_store_info(with_areas(data.get("stores") or [], self._areas), self._store_info)
+            data["regions"] = copy.deepcopy(self._regions)
             return data
 
     def save_areas(self, areas: Mapping[str, Any]) -> None:
@@ -310,8 +334,20 @@ class LocalStorage(BaseStorage):
 
     def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
         with self._lock:
-            self._store_info = {**self._store_info, store_id: clean_store_info(info)}
+            self._store_info = {**self._store_info, store_id: {**(self._store_info.get(store_id) or {}), **clean_store_info(info)}}
             self._write_json(self.store_info_path, self._store_info)
+
+    def save_regions(self, regions: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._regions = clean_regions(regions)
+            self._write_json(self.regions_path, self._regions)
+
+    def add_store(self, store: Mapping[str, Any]) -> None:
+        with self._lock:
+            stores = self._dataset.setdefault("stores", [])
+            if not any(s.get("id") == store["id"] for s in stores):
+                stores.append(copy.deepcopy(dict(store)))
+                self._write_json(self.themes_path, self._dataset)
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
         with self._lock:
@@ -512,7 +548,10 @@ class SupabaseStorage(BaseStorage):
             data["themes"] = themes
             # Supabase 에 새 매장(제보 승인분)이 있으면 매장 목록에 합친다
             stores = data.get("stores") or []
+            settings = self._fetch_settings()
             known = {s.get("id") for s in stores}
+            stores += [dict(v) for k, v in (settings.get("added") or {}).items() if k not in known]
+            known |= set(settings.get("added") or {})
             for t in themes:
                 sid = t.get("store_id")
                 if sid and sid not in known:
@@ -532,14 +571,14 @@ class SupabaseStorage(BaseStorage):
                         }
                     )
                     known.add(sid)
-            settings = self._fetch_settings()
+            data["regions"] = clean_regions(settings.get("regions") or {})
             data["stores"] = with_store_info(with_areas(stores, clean_areas(settings.get("areas") or {})), settings.get("stores") or {})
             self._cache["dataset"] = data
             self._cache_at = _t.monotonic()
             return copy.deepcopy(data)
 
     def _fetch_settings(self, strict: bool = False) -> dict[str, Any]:
-        """운영진 설정 {"areas": {...}, "stores": {...}}. strict 면 실패를 숨기지 않는다(덮어써서 잃지 않게)."""
+        """운영진 설정 {"areas": 매장별 세부 지역, "stores": 고친 매장 정보, "added": 등록한 매장, "regions": 지역 분류}. strict 면 실패를 숨기지 않는다(덮어써서 잃지 않게)."""
         if self.fallback_reason and not strict:   # 이미 연결에 실패했으면 다시 기다리지 않는다
             return {}
         try:
@@ -553,7 +592,7 @@ class SupabaseStorage(BaseStorage):
             return {}
 
     def _save_settings(self, change: Any) -> None:
-        payload = {"areas": {}, "stores": {}, **self._fetch_settings(strict=True), "type": "settings"}
+        payload = {"areas": {}, "stores": {}, "added": {}, "regions": {}, **self._fetch_settings(strict=True), "type": "settings"}
         change(payload)
         row = {"id": SETTINGS_ID, "status": "approved", "payload": payload, "source_url": "", "reviewed_at": now_iso()}
         try:
@@ -566,7 +605,13 @@ class SupabaseStorage(BaseStorage):
         self._save_settings(lambda p: p.update(areas={**p["areas"], **clean_areas(areas)}))
 
     def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
-        self._save_settings(lambda p: p.update(stores={**p["stores"], store_id: clean_store_info(info)}))
+        self._save_settings(lambda p: p.update(stores={**p["stores"], store_id: {**(p["stores"].get(store_id) or {}), **clean_store_info(info)}}))
+
+    def save_regions(self, regions: Mapping[str, Any]) -> None:
+        self._save_settings(lambda p: p.update(regions=clean_regions(regions)))
+
+    def add_store(self, store: Mapping[str, Any]) -> None:
+        self._save_settings(lambda p: p.update(added={store["id"]: dict(store), **p["added"]}))
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
         if not self.can_review or self.fallback_reason:   # 목록에 쓰려면 service key 가 필요하다
