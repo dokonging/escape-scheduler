@@ -177,12 +177,16 @@ class ScheduleOptions:
     max_plans: int = 3
     pinned_dates: dict[str, str] = field(default_factory=dict)
     time_limit_s: float = DEFAULT_TIME_LIMIT_S
+    min_gap_min: int = 0            # 모든 전환에 이동시간 외로 요구하는 최소 휴식(여유로운 일정)
+    max_themes_per_day: int = 0     # 하루 최대 테마 수(0 = 제한 없음)
 
     def __post_init__(self) -> None:
         self.slack_min = int(self.slack_min or 0)
         if self.slack_min < 0:
             raise ValueError("slack_min(패기 허용)은 0 이상이어야 합니다.")
         self.tight_gap_min = max(0, int(self.tight_gap_min or 0))
+        self.min_gap_min = max(0, int(self.min_gap_min or 0))
+        self.max_themes_per_day = max(0, int(self.max_themes_per_day or 0))
         self.lunch_minutes = max(0, int(self.lunch_minutes or 0))
         self.dinner_minutes = max(0, int(self.dinner_minutes or 0))
         self.players = max(1, int(self.players or 2))
@@ -395,7 +399,7 @@ class _Theme:
     __slots__ = (
         "idx", "id", "name", "store_id", "store_idx", "duration", "slots", "tight",
         "difficulty", "fear", "genre", "note", "booking_url", "open_rule", "raw",
-        "min_players", "max_players",
+        "min_players", "max_players", "slots_by_date",
     )
 
     def __init__(self, idx: int, raw: Mapping[str, Any], store_idx: int):
@@ -409,7 +413,9 @@ class _Theme:
         if self.duration <= 0:
             raise ValueError(f"'{self.name}' 테마의 duration_min 이 없습니다.")
         slots = sorted({parse_clock(s) for s in (raw.get("time_slots") or [])})
-        if not slots:
+        # 날짜별 실제 시간표(없는 날짜는 기본 time_slots 사용, 빈 목록이면 그날은 불가)
+        self.slots_by_date = {str(d): tuple(sorted({parse_clock(s) for s in v})) for d, v in (raw.get("time_slots_by_date") or {}).items()}
+        if not slots and not any(self.slots_by_date.values()):
             raise ValueError(f"'{self.name}' 테마의 time_slots 가 비어 있습니다.")
         self.slots = tuple(slots)
         self.tight = bool(raw.get("tight", False))
@@ -540,7 +546,7 @@ def _build_nodes(themes: Sequence[_Theme], allowed_indices: Sequence[int], day: 
     nodes: list[_Node] = []
     for ti in allowed_indices:
         t = themes[ti]
-        for k, s in enumerate(t.slots):
+        for k, s in enumerate(t.slots_by_date.get(day.date, t.slots)):
             e = s + t.duration
             if s >= day.earliest and e <= day.latest:
                 nodes.append(_Node(len(nodes), ti, k, s, e))
@@ -565,7 +571,7 @@ def _build_edges(
             same = ta.store_idx == tb.store_idx
             travel = 0.0 if same else float(travel_lookup(ta.store_idx, tb.store_idx)[0])
             tight_transition = ta.tight or tb.tight
-            tight_extra = float(options.tight_gap_min if tight_transition else 0)
+            tight_extra = float(max(options.min_gap_min, options.tight_gap_min if tight_transition else 0))
             slack_allowed = float(0 if (tight_transition and options.slack_skip_tight) else options.slack_min)
             if gap < travel + tight_extra - slack_allowed:
                 continue  # 하드 제약 위반 → 후보에서 제외
@@ -670,7 +676,7 @@ def _solve_day(
 
     # 종료 처리: 마지막 테마 뒤 남은 식사 배치 + 마감 여유 보너스
     results: dict[int, list[dict[str, Any]]] = {0: [{"score": 0.0, "path": (), "final_end": None}]}
-    for m in range(1, n_themes + 1):
+    for m in range(1, min(n_themes, options.max_themes_per_day or n_themes) + 1):
         for (mask, nid, flags), beam in layers[m].items():
             node = nodes[nid]
             final_end: float = float(node.end)
@@ -787,7 +793,7 @@ def _replay_day(
             travel_sources.append({"from": pt.store_id, "to": t.store_id, **{k: meta.get(k) for k in ("source", "estimated", "fallback", "mode_used", "distance_km")}})
             gap = node.start - prev_node.end
             tight_transition = pt.tight or t.tight
-            tight_extra = float(options.tight_gap_min if tight_transition else 0)
+            tight_extra = float(max(options.min_gap_min, options.tight_gap_min if tight_transition else 0))
             slack_allowed = float(0 if (tight_transition and options.slack_skip_tight) else options.slack_min)
             placed: list[tuple[_Meal, float, float]] = []
             if has_meals:
@@ -957,6 +963,7 @@ def _open_timeline_entry(block: Mapping[str, Any], theme_raw: Mapping[str, Any],
         "is_open_passed": open_dt <= now_kst,
         "rule_days_before": days_before,
         "booking_url": block.get("booking_url") or theme_raw.get("booking_url") or "",
+        "rule_unknown": bool(theme_raw.get("open_rule_unknown")),
     }
 
 
@@ -1096,7 +1103,7 @@ def schedule(
         return {
             "ok": False,
             "plans": [],
-            "warnings": warnings + ["선택된 테마가 없습니다. 왼쪽 목록에서 테마를 골라 담아 주세요."],
+            "warnings": warnings + ["선택된 테마가 없습니다. 테마를 골라 담아 주세요."],
             "diagnostics": {"infeasible_themes": [], "suggestions": []},
             "stats": {"elapsed_ms": round(elapsed_ms0, 1), "candidates": 0},
             "options": _options_echo(options),
@@ -1177,7 +1184,8 @@ def schedule(
     timed_out = False
     for day in day_specs:
         allowed = tuple(i for i in range(n_themes) if pins.get(themes[i].id) in (None, day.date))
-        sig = (day.earliest, day.latest, day.lunch_minutes, day.dinner_minutes, allowed)
+        slots_sig = day.date if any(t.slots_by_date for t in themes) else ""
+        sig = (day.earliest, day.latest, day.lunch_minutes, day.dinner_minutes, allowed, slots_sig)
         if sig in cache:
             nodes, results, info = cache[sig]
         else:
@@ -1199,7 +1207,7 @@ def schedule(
     infeasible = []
     for t in themes:
         if not any_day_slot[t.idx]:
-            infeasible.append({"theme_id": t.id, "name": t.name, "reason": "모든 날짜의 시작/종료 시각 제한 밖이라 넣을 수 있는 타임이 없습니다."})
+            infeasible.append({"theme_id": t.id, "name": t.name, "reason": "고른 날짜와 시간 안에 예약할 수 있는 타임이 없습니다."})
         elif not (reachable_bits & (1 << t.idx)):
             infeasible.append({"theme_id": t.id, "name": t.name, "reason": "다른 테마·이동시간·식사 조건과 함께는 어느 날짜에도 배치할 수 없습니다."})
     if infeasible:
@@ -1470,6 +1478,8 @@ def _options_echo(options: ScheduleOptions) -> dict[str, Any]:
         "slack_min": options.slack_min,
         "slack_skip_tight": options.slack_skip_tight,
         "tight_gap_min": options.tight_gap_min,
+        "min_gap_min": options.min_gap_min,
+        "max_themes_per_day": options.max_themes_per_day,
         "prefer_same_store": options.prefer_same_store,
         "mode": options.mode,
         "players": options.players,
@@ -1561,7 +1571,7 @@ def validate_plan(
             seen_themes.append(tid)
             raw = themes_by_id.get(tid)
             if raw is not None:
-                slots = {parse_clock(s) for s in raw.get("time_slots") or []}
+                slots = {parse_clock(s) for s in (raw.get("time_slots_by_date") or {}).get(d_label, raw.get("time_slots") or [])}
                 if tb["start_min"] not in slots:
                     violations.append(f"[{d_label}] '{tb['name']}' 시작 {tb['start']} 은 타임표에 없습니다.")
                 if tb["end_min"] - tb["start_min"] != int(raw.get("duration_min", 0)):
@@ -1574,7 +1584,7 @@ def validate_plan(
             sb = stores_by_id.get(cur["store_id"]) or {"id": cur["store_id"]}
             travel = 0.0 if same else float(resolver.lookup(sa, sb, options.mode)[0])
             tight = bool(prev.get("tight")) or bool(cur.get("tight"))
-            tight_extra = float(options.tight_gap_min if tight else 0)
+            tight_extra = float(max(options.min_gap_min, options.tight_gap_min if tight else 0))
             slack_allowed = float(0 if (tight and options.slack_skip_tight) else options.slack_min)
             overlap = max(0.0, travel + tight_extra - gap)
             if overlap > slack_allowed + eps:

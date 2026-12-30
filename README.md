@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-45%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-70%20passed-brightgreen)
 
 ---
 
@@ -30,11 +30,24 @@
 
 | 탭 | 하는 일 |
 | --- | --- |
-| **일정 짜기** | 테마 고르기 → 날짜와 시간 → 조건 → **최적 플랜 찾기** → 플랜 A·B·C 타임라인, 예약 오픈 일정, 비용. 없는 테마는 **직접 등록하기** (지금 일정에 바로 사용 + 운영진 제보) |
+| **🗓️ 일정 짜기** | ① 날짜·가능 시간·스타일(빡센/여유로운) → ② 지역 → 매장 → 테마 (버튼 또는 자연어) → ③ 조건 → 플랜 비교 |
 | **제보·데이터 현황** | 저장소 상태(로컬/Supabase), 승인된 테마, 제보 처리 상태 |
 | **운영진** | `ADMIN_PASSWORD` 인증 후 제보 승인(정식 DB 반영) / 반려 |
 
 휴대폰(375px)에서 가로 스크롤 없이 위에서 아래로 한 줄로 이어지도록 설계했습니다.
+
+### 시간표 자동 조회 (`timetable.py`)
+
+- 이용자가 매장을 열 때 **공식 예약 페이지**에서 날짜별 시간표를 읽고 30분간 캐시합니다. 일괄 수집은 하지 않습니다.
+- 예약이 열리지 않은 날짜를 요청하면 일부 사이트는 **오류 없이 오늘 시간표**를 돌려줍니다. 응답의 날짜와 지점을 대조하고, 다르면 열려 있는 같은 요일(공휴일 제외)을 다시 조회합니다.
+- `robots.txt` 가 막은 경로는 조회하지 않습니다. 예: 플러스이스케이프는 `/api/` 가 금지되어 확인해 둔 시간표를 씁니다.
+- 이용자가 넣은 URL 은 공인 IP 의 http/https 만 허용하고, 리다이렉트마다 다시 검사합니다.
+
+### 자연어 입력 (`llm.py`)
+
+- Gemini 는 문장을 **조건으로 바꾸는 일만** 합니다. 일정 계산과 검증은 `engine.py` 가 합니다.
+- 응답은 허용된 테마 id·범위만 통과시키고, 페이지에서 뽑은 시각은 원문에 실제로 있는 것만 인정합니다.
+- 키가 없거나 호출이 실패하면 규칙 해석으로 이어집니다. 접속당 30회, 하루 전체 300회로 제한합니다.
 
 ### 조건 옵션
 
@@ -102,7 +115,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 45개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 70개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -303,7 +316,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-45 passed
+70 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -325,7 +338,8 @@ $ python tests/test_engine.py
 | `test_validator_detects_violation` | 검증기가 잘못된 타임표를 잡아냄 |
 | `test_storage.py` (12) | 제보 pending → 승인 → 정식 DB(+새 매장) · 반려 · 오류 · Supabase 장애 시 시드 표시·복구 · 시드/DB 병합 · GRANT 확인 · row 왕복 변환 |
 | `test_api_clients.py` (13) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
-| `test_app_smoke.py` (5) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_timetable_llm.py` (25) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 · AI 응답 검증 |
+| `test_app_smoke.py` (8) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.
@@ -357,7 +371,7 @@ $ python tests/test_engine.py
 
 ### 검증 · 품질 지표
 
-- `pytest` **45개 통과** — 하드 제약 위반 0건, 7테마×2일 2초 내 탐색, 오픈 타임라인 규칙 일치
+- `pytest` **70개 통과** — 하드 제약 위반 0건, 7테마×2일 2초 내 탐색, 오픈 타임라인 규칙 일치
 - 7테마 2일 탐색 후보 1,000+ 개 중 구조가 다른 상위 3개 선택
 - 모듈 분리: `engine.py`(순수 로직, UI 0줄) · `storage.py`(저장소 추상화) · `api_clients.py`(외부 API) · `app.py`(UI)
 - 외부 키 없이도 동작하는 **기본값 폴백** 설계(로컬 JSON · 내장 이동시간 테이블 · 하버사인 추정)

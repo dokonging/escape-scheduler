@@ -55,7 +55,7 @@ def test_local_storage_reads_seed_dataset(data_dir: Path):
     assert st.mode == "local"
     ds = st.dataset()
     assert len(ds["themes"]) == 7
-    assert len(ds["stores"]) == 3
+    assert len(ds["stores"]) == 9
     assert st.list_submissions() == []
     # dataset 은 복사본이어야 한다(원본 오염 방지)
     ds["themes"].clear()

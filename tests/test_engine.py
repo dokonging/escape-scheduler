@@ -91,8 +91,8 @@ def test_seed_data_matches_confirmed_facts():
     stores = {s["id"]: s for s in ds["stores"]}
     themes = {t["id"]: t for t in ds["themes"]}
 
-    # 매장 3곳
-    assert len(stores) == 3
+    # 매장 9곳(시간표 자동 8곳, 플러스이스케이프는 자동 조회 불가)
+    assert len(stores) == 9 and [k for k, s in stores.items() if not s.get("sync")] == ["plus_escape"]
     assert stores["plus_escape"]["address"] == "대구광역시 동구 장등로 36-1 6층"
     assert stores["plus_escape"]["lat"] is None and stores["plus_escape"]["lng"] is None  # 미확인 좌표는 null
     assert stores["seoul_escape_daegu"]["address"] == "대구 중구 동성로6길 52"

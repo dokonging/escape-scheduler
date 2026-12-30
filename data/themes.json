@@ -35,6 +35,7 @@
       "coord_source": "카카오맵 길찾기 결과(2026-12-30, 동성로6길 52 → 동성로 15-1 도보 경로)",
       "coord_note": "카카오맵 길찾기에서 조회된 좌표. KAKAO_REST_API_KEY 설정 시 카카오 로컬 API로 다시 조회할 수 있습니다.",
       "booking_url": "https://www.seoul-escape.com/reservation?branch=4",
+      "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "4"},
       "note": "오모테나시·춘단화는 매장 지하 1층(B1) 방문 안내. 예약 후 1시간 이내 미입금 시 자동 취소. 게임 시작 10분 전 도착 권장."
     },
     {
@@ -48,7 +49,44 @@
       "coord_source": "카카오맵 길찾기 결과(2026-12-30, 동성로6길 52 → 동성로 15-1 도보 경로)",
       "coord_note": "카카오맵 길찾기에서 조회된 좌표. KAKAO_REST_API_KEY 설정 시 카카오 로컬 API로 다시 조회할 수 있습니다.",
       "booking_url": "https://www.xn--2e0b040a4xj.com/reservation",
+      "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "1"},
       "note": "현장 결제(선입금 없음). 시작 15분 전 도착 필수."
+    },
+    {
+      "id": "littleboy_daegu", "name": "리틀보이", "region": "대구", "district": "중구",
+      "address": "대구 중구 동성로3길 68 4층", "lat": null, "lng": null,
+      "booking_url": "https://www.seoul-escape.com/reservation?branch=9", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "9"}
+    },
+    {
+      "id": "seoul_escape_hongdae", "name": "서울이스케이프룸 홍대점", "region": "서울", "district": "마포구",
+      "address": "서울 마포구 와우산로17길 11 3층", "lat": null, "lng": null,
+      "booking_url": "https://www.seoul-escape.com/reservation?branch=1", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "1"}
+    },
+    {
+      "id": "earth_escape_hongdae_adventure", "name": "지구별방탈출 홍대어드벤처점", "region": "서울", "district": "마포구",
+      "address": "서울 마포구 와우산로21길 31 3층", "lat": null, "lng": null,
+      "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=2", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "2"}
+    },
+    {
+      "id": "earth_escape_hongdae_lastcity", "name": "지구별방탈출 홍대라스트시티점", "region": "서울", "district": "마포구",
+      "address": "서울 마포구 홍익로 10 지하2층", "lat": null, "lng": null,
+      "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=4", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "4"}
+    },
+    {
+      "id": "earth_escape_hongdae_pictures", "name": "지구별방탈출 홍대픽처스점", "region": "서울", "district": "마포구",
+      "address": "서울 마포구 양화로 156 지하2층", "lat": null, "lng": null,
+      "booking_url": "https://www.xn--2e0b040a4xj.com/reservation?branch=5", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.xn--2e0b040a4xj.com", "branch": "5"}
+    },
+    {
+      "id": "seoul_escape_seomyeon", "name": "서울이스케이프룸 부산 서면점", "region": "부산", "district": "부산진구",
+      "address": "부산 부산진구 서전로10번길 61 3층", "lat": null, "lng": null,
+      "booking_url": "https://www.seoul-escape.com/reservation?branch=6", "note": "",
+      "sync": {"kind": "eve", "base": "https://www.seoul-escape.com", "branch": "6"}
     }
   ],
   "travel_defaults": {

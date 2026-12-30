@@ -85,6 +85,8 @@ def theme_to_row(theme: Mapping[str, Any]) -> dict[str, Any]:
         "store_address": theme.get("store_address"),
         "store_lat": theme.get("store_lat"),
         "store_lng": theme.get("store_lng"),
+        "price_unknown": bool(theme.get("price_unknown")),
+        "open_rule_unknown": bool(theme.get("open_rule_unknown")),
     }
     return row
 
@@ -121,10 +123,20 @@ def row_to_theme(row: Mapping[str, Any]) -> dict[str, Any]:
         theme.pop("price_table")
     if extra.get("store"):
         theme["store"] = extra["store"]
+    for k in ("price_unknown", "open_rule_unknown"):
+        if extra.get(k):
+            theme[k] = True
     for k in ("store_address", "store_lat", "store_lng"):
         if extra.get(k) is not None:
             theme[k] = extra[k]
     return theme
+
+
+def submission_themes(sub: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """제보 1건에 담긴 테마들. 매장 제보(type=store)는 여러 개, 예전 테마 제보는 1개."""
+    payload = sub.get("payload") or {}
+    themes = payload.get("themes") if payload.get("type") == "store" else [payload]
+    return [{**copy.deepcopy(dict(t)), "status": "approved"} for t in themes or []]
 
 
 # ---------------------------------------------------------------------------
@@ -292,9 +304,8 @@ class LocalStorage(BaseStorage):
             if sub is None:
                 raise KeyError(f"제보를 찾을 수 없습니다: {submission_id}")
             if decision == "approved":
-                theme = copy.deepcopy(dict(sub.get("payload") or {}))
-                theme["status"] = "approved"
-                self.upsert_theme(theme)
+                for theme in submission_themes(sub):
+                    self.upsert_theme(theme)
             sub["status"] = decision
             sub["reviewed_at"] = now_iso()
             sub["review_note"] = review_note
@@ -431,6 +442,7 @@ class SupabaseStorage(BaseStorage):
                             "lng": snap.get("lng") if snap.get("lng") is not None else t.get("store_lng"),
                             "booking_url": t.get("booking_url"),
                             "note": snap.get("note", ""),
+                            "sync": snap.get("sync"),
                         }
                     )
                     known.add(sid)
@@ -484,9 +496,8 @@ class SupabaseStorage(BaseStorage):
             raise KeyError(f"제보를 찾을 수 없습니다: {submission_id}")
         sub = rows[0]
         if decision == "approved":
-            theme = copy.deepcopy(dict(sub.get("payload") or {}))
-            theme["status"] = "approved"
-            self.upsert_theme(theme)
+            for theme in submission_themes(sub):
+                self.upsert_theme(theme)
         update = {"status": decision, "reviewed_at": now_iso(), "review_note": review_note}
         try:
             self._writer().table("submissions").update(update).eq("id", submission_id).execute()

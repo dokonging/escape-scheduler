@@ -1,10 +1,7 @@
 """app.py — 방탈출 연방 스케줄러 화면 (Streamlit).
 
-- 일정 짜기: 테마 → 날짜 → 조건 → 플랜 비교 · 예약 오픈 일정
-- 제보·데이터 현황: 승인된 테마와 제보 상태
-- 운영진: ADMIN_PASSWORD 인증 후 제보 승인 / 반려
-
-계산은 engine.py(순수 Python)가 담당한다. 모든 화면은 375px 휴대폰 폭을 기준으로 한 줄 흐름으로 배치한다.
+흐름: 1) 날짜·시간·스타일 → 2) 지역 → 매장 → 테마 (버튼 또는 자연어) → 3) 조건 → 플랜
+시간표는 timetable.py 가 매장 공식 예약 페이지에서 읽고, 자연어는 llm.py 가 해석하며, 일정 계산은 engine.py 가 한다.
 """
 
 from __future__ import annotations
@@ -13,19 +10,24 @@ import hashlib
 import hmac
 import html
 import re
-import uuid
 from datetime import date, datetime, time, timedelta
 
 import streamlit as st
 
 import api_clients
 import engine
+import llm
 import storage as storage_mod
+import timetable
 
-st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_icon=":material/lock_open:", layout="centered")
+st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_icon="🔐", layout="centered")
 
 WEEKDAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
-MODE_LABELS = {"transit": "대중교통", "walk": "도보", "taxi": "택시"}
+MODE_LABELS = {"transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "🚕 택시"}
+STYLE_LABELS = {"tight": "🔥 빡센 일정이 좋아요", "relaxed": "🌿 여유로운 일정이 좋아요"}
+TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
+NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
+MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
 MEAL_CHOICES = [30, 45, 60, 90]
 
 # 색은 .streamlit/config.toml 의 테마와 맞춘다. 사용자 입력은 반드시 esc() 를 거쳐 HTML 에 넣는다.
@@ -58,6 +60,8 @@ CSS = """
 .es-tl > .c.theme > div {background: #F1F5F4; border-radius: 8px; padding: .55rem .8rem;}
 .es-tl > .c.move {color: #5B646C; font-size: .875rem; border-left-style: dotted;}
 .es-tl > .t.move {font-weight: 400; font-size: .8125rem; color: #5B646C; padding-top: .35rem;}
+.es-slots {font-size: .875rem; margin-top: .15rem;}
+.es-slots b {font-weight: 600; margin-right: .35rem;}
 .es-line {display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid #E6E8EB;}
 .es-line > :last-child {text-align: right; flex: none; max-width: 55%;}
 .es-open {padding: .7rem 0; border-bottom: 1px solid #E6E8EB;}
@@ -111,15 +115,9 @@ def storage_config_key(sec: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def default_trip_start() -> date:
-    """기본 여행 시작일: 대구 예시(2027-01-21). 지난 뒤에는 오늘(KST) + 14일."""
-    example, today = date(2027, 1, 21), datetime.now(engine.KST).date()
-    return example if today <= example else today + timedelta(days=14)
-
-
 def timeline_html(day: dict) -> str:
     """하루 일정을 세로 타임라인으로 그린다(휴대폰에서도 가로 스크롤 없음)."""
-    out = [f'<div class="es-day"><b>{esc(day["date_label"])}</b><span class="es-sub">{esc(day["start"])} ~ {esc(day["end"])}, 테마 {day["theme_count"]}개</span></div><div class="es-tl">']
+    out = [f'<div class="es-day"><b>📅 {esc(day["date_label"])}</b><span class="es-sub">{esc(day["start"])} ~ {esc(day["end"])}, 테마 {day["theme_count"]}개</span></div><div class="es-tl">']
     for b in day["blocks"]:
         if b["kind"] == "theme":
             notes = [b["store_name"]]
@@ -127,44 +125,45 @@ def timeline_html(day: dict) -> str:
                 notes.append(f"앞 테마와 {b['overlap_before_min']:.0f}분 겹침")
             elif b["wait_before_min"] and b["wait_before_min"] > 0:
                 notes.append(f"대기\u00a0{b['wait_before_min']:.0f}분")
-            tag = '<span class="es-tag">빡센 테마</span>' if b["tight"] else ""
+            tag = '<span class="es-tag">🔥 빡센 테마</span>' if b["tight"] else ""
             out.append(
                 f'<div class="t">{esc(b["start_label"])}<small>{esc(b["end_label"])}</small></div>'
                 f'<div class="c theme"><div><span class="es-name">{esc(b["name"])}</span>{tag}'
                 f'<div class="es-sub">{esc(" · ".join(notes))}</div></div></div>'
             )
         elif b["kind"] == "travel":
-            way = {"walk": "도보", "taxi": "택시"}.get(b.get("mode"), "대중교통")
+            way = MODE_LABELS.get(b.get("mode"), "이동")
             est = " (추정)" if b.get("estimated") else ""
             out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">{esc(b["to_store_name"])}까지 {way} {b["minutes"]:.0f}분{est}</div>')
         elif b["kind"] == "meal":
-            out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">{esc(b["meal_label"])} {b["minutes"]}분 확보</div>')
+            out.append(f'<div class="t move">{esc(b["start"])}</div><div class="c move">🍽️ {esc(b["meal_label"])} {b["minutes"]}분 확보</div>')
     return "".join(out) + "</div>"
 
 
-def open_timeline_html(items: list[dict]) -> str:
+def open_timeline_html(items: list[dict], live: tuple = ()) -> str:
     groups: dict[str, list[dict]] = {}
     for item in items:
-        groups.setdefault(item["open_dt"], []).append(item)
+        groups.setdefault("" if item["theme_id"] in live else item["open_dt"], []).append(item)
     out = []
-    for group in groups.values():
+    for key, group in sorted(groups.items()):
         head = group[0]
         days = head.get("days_until_open")
-        status = "이미 열림" if head.get("is_open_passed") else {0: "오늘", 1: "내일"}.get(days, f"{days}일 뒤")
+        status = "🟢 예약 중" if not key else "이미 열림" if head.get("is_open_passed") else {0: "오늘", 1: "내일"}.get(days, f"{days}일 뒤")
         rows = []
         for it in group:
             link = booking_link(it.get("booking_url"), "예약")
             rows.append(f'<div>{esc(it["theme_name"])} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {link}</div>')
-        out.append(f'<div class="es-open"><div><span>{esc(head["open_label"])}</span><span class="es-sub">{esc(status)}</span></div>{"".join(rows)}</div>')
+        out.append(f'<div class="es-open"><div><span>{esc(head["open_label"] if key else "지금 예약 가능")}</span><span class="es-sub">{esc(status)}</span></div>{"".join(rows)}</div>')
     return "".join(out)
 
 
 def render_plan(plan: dict, ds: dict) -> None:
     """플랜 1개: 요약 → 날짜별 타임라인 → 예약 오픈 일정 → 비용·점수(접힘)."""
     players = plan.get("players", 2)
-    stats = [(f"{players}인 비용", f"{plan['total_cost']:,}원"), ("총 대기", f"{plan['total_wait_min']:.0f}분")]
+    unknown = sum(1 for c in plan["cost_breakdown"] if not c["total"])
+    stats = [(f"💰 {players}인 비용", f"{plan['total_cost']:,}원" + (" + α" if unknown else "")), ("⏳ 총 대기", f"{plan['total_wait_min']:.0f}분")]
     if plan["total_overlap_min"]:
-        stats.append(("패기 겹침", f"{plan['total_overlap_min']:.0f}분"))
+        stats.append(("⚡ 패기 겹침", f"{plan['total_overlap_min']:.0f}분"))
     show_html(stats_html(stats))
 
     violations = plan.get("_violations")
@@ -173,23 +172,28 @@ def render_plan(plan: dict, ds: dict) -> None:
     if violations:
         st.error("이 플랜은 조건에 맞지 않는 부분이 있습니다: " + " / ".join(violations))
     else:
-        show_html('<div class="es-ok">타임표, 이동시간, 식사, 시간 제한을 모두 지킨 일정입니다.</div>')
+        show_html('<div class="es-ok">✅ 타임표, 이동시간, 식사, 시간 제한을 모두 지킨 일정입니다.</div>')
     for w in plan.get("warnings") or []:
         st.warning(w)
 
     show_html("".join(timeline_html(d) for d in plan["days"] if d["themes"]))
 
-    st.markdown("#### 예약 오픈 일정")
-    show_html(open_timeline_html(plan.get("open_timeline", [])))
+    st.markdown("#### ⏰ 예약 오픈 일정")
+    known = [it for it in plan.get("open_timeline", []) if not it.get("rule_unknown") or it["theme_id"] in plan.get("_live", ())]
+    show_html(open_timeline_html(known, plan.get("_live", ())))
+    others = [it for it in plan.get("open_timeline", []) if it not in known]
+    if others:
+        rows = "".join(f'<div>{esc(it["theme_name"])} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {booking_link(it.get("booking_url"), "예약 페이지")}</div>' for it in others)
+        show_html(f'<div class="es-open"><div>🔎 오픈 시각은 매장에서 확인하세요</div>{rows}</div>')
 
-    with st.expander("비용 내역"):
+    with st.expander("💰 비용 내역"):
         rows = []
         for c in plan["cost_breakdown"]:
             note = f'<div class="es-sub">{esc(c["note"])}</div>' if c.get("note") else ""
-            rows.append(f'<div class="es-line"><div>{esc(c["name"])}{note}</div><b>{c["total"]:,}원</b></div>')
+            rows.append(f'<div class="es-line"><div>{esc(c["name"])}{note}</div><b>{f"{c['total']:,}원" if c["total"] else "가격 미확인"}</b></div>')
         show_html("".join(rows))
         st.caption("정가와 선결제가 기준입니다. 조조, 심야, 연방 할인은 빠져 있을 수 있습니다.")
-    with st.expander("점수 근거"):
+    with st.expander("📊 점수 근거"):
         sb = plan.get("score_breakdown", {})
         items = [
             ("같은 매장 연방", "다음 타임을 바로 이어 할수록 높음", sb.get("same_store_bonus", 0)),
@@ -204,44 +208,19 @@ def render_plan(plan: dict, ds: dict) -> None:
 
 def init_state() -> None:
     ss = st.session_state
-    ss.setdefault("cart", {})          # theme_id -> {"theme": dict, "pinned_date": str|None}
-    ss.setdefault("temp_themes", {})   # theme_id -> theme dict (세션 1회성 임시 사용)
-    if "days" not in ss:
-        first = default_trip_start()
-        ss.days = [
-            {"uid": uuid.uuid4().hex[:8], "date": first, "earliest": time(10, 0), "latest": time(23, 0), "next_day": False},
-            {"uid": uuid.uuid4().hex[:8], "date": first + timedelta(days=1), "earliest": time(10, 0), "latest": time(23, 0), "next_day": False},
-        ]
+    ss.setdefault("trip", None)        # {"days": [{"date","start","end"}], "style"} · 1단계 완료 전에는 None
+    ss.setdefault("editing", True)
+    ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None}
+    ss.setdefault("temp_themes", {})   # 이번 세션에서 등록한 테마
+    ss.setdefault("temp_stores", {})
+    ss.setdefault("open_store", None)
+    ss.setdefault("counts", {"ask": 0, "lookup": 0})
     ss.setdefault("result", None)
-    ss.setdefault("result_dataset", None)
-    ss.setdefault("result_resolver", None)
     ss.setdefault("admin_ok", False)
 
 
-def _date_str(d) -> str:
-    if isinstance(d, datetime):
-        return d.date().isoformat()
-    if isinstance(d, date):
-        return d.isoformat()
-    return str(d)[:10]
-
-
-def _time_str(t) -> str:
-    if hasattr(t, "strftime"):
-        return t.strftime("%H:%M")
-    return str(t)
-
-
-def build_days_payload(days_state: list[dict]) -> list[dict]:
-    out = []
-    for day in days_state:
-        earliest = _time_str(day["earliest"])
-        latest = _time_str(day["latest"])
-        if day.get("next_day"):
-            hh, mm = int(latest[:2]), int(latest[3:5])
-            latest = f"{hh + 24:02d}:{mm:02d}"
-        out.append({"date": _date_str(day["date"]), "earliest": earliest, "latest": latest})
-    return out
+def today_kst() -> date:
+    return datetime.now(engine.KST).date()
 
 
 def current_dataset(store_obj: storage_mod.BaseStorage) -> dict:
@@ -250,8 +229,9 @@ def current_dataset(store_obj: storage_mod.BaseStorage) -> dict:
     themes_by_id = {t["id"]: t for t in ds.get("themes", [])}
     for tid, t in st.session_state.temp_themes.items():
         themes_by_id.setdefault(tid, t)
-    # 제보 승인 등으로 생긴 매장 스냅샷 반영
+    # 이번 세션에서 등록한 매장과, 제보 승인으로 생긴 매장 스냅샷 반영
     stores = list(ds.get("stores") or [])
+    stores += [v for k, v in st.session_state.temp_stores.items() if k not in {s.get("id") for s in stores}]
     known = {s.get("id") for s in stores}
     for t in themes_by_id.values():
         snap = t.get("store") if isinstance(t.get("store"), dict) else {}
@@ -268,6 +248,7 @@ def current_dataset(store_obj: storage_mod.BaseStorage) -> dict:
                     "lng": snap.get("lng") if snap.get("lng") is not None else t.get("store_lng"),
                     "booking_url": t.get("booking_url"),
                     "note": snap.get("note", ""),
+                    "sync": snap.get("sync"),
                 }
             )
             known.add(sid)
@@ -281,6 +262,8 @@ def store_lookup(ds: dict) -> dict:
 
 
 def price_text(theme: dict) -> str:
+    if not theme.get("price_table") and not theme.get("price_per_person") and theme.get("prepay_price_per_person") is None:
+        return "가격 미확인"
     if theme.get("price_table"):
         try:
             t2 = engine.theme_cost(theme, 2)[0]
@@ -290,11 +273,6 @@ def price_text(theme: dict) -> str:
     if theme.get("prepay_price_per_person") is not None:
         return f"1인 {int(theme.get('price_per_person') or 0):,}원 · 선결제 {int(theme['prepay_price_per_person']):,}원"
     return f"1인 {int(theme.get('price_per_person') or 0):,}원"
-
-
-def _slugify(text: str) -> str:
-    s = re.sub(r"[^0-9a-zA-Z가-힣]+", "-", str(text)).strip("-")
-    return s[:20] or "theme"
 
 
 # ---------------------------------------------------------------------------
@@ -319,316 +297,518 @@ if ss.get("flash"):
     st.toast(ss.pop("flash"), icon=":material/check:")
 
 # ---------------------------------------------------------------------------
-# 헤더
+# 1단계: 날짜 · 시간 · 스타일
 # ---------------------------------------------------------------------------
-st.markdown(CSS, unsafe_allow_html=True)
-st.title("연방 스케줄러")
-st.markdown("하고 싶은 방탈출 테마를 고르면 이동시간과 타임표를 맞춰 하루 일정을 짜 드립니다.")
-
-tab1, tab2, tab3 = st.tabs(["일정 짜기", "제보·데이터 현황", "운영진"])
-
-# ===========================================================================
-# TAB 1 · 일정 짜기 (테마 → 날짜 → 조건 → 결과, 한 줄 흐름)
-# ===========================================================================
-with tab1:
-    # ------------------------------------------------------------------ 테마
-    st.subheader("테마 고르기")
-
-    def _store_of(t: dict) -> dict:
-        return stores_by_id.get(t.get("store_id")) or t.get("store") or {}
-
-    def _region_of(t: dict) -> str:
-        return _store_of(t).get("region") or "기타"
-
-    regions = sorted({_region_of(t) for t in approved_themes})
-    region = "전체"
-    if len(regions) > 1:
-        region_opts = ["전체"] + regions
-        if ss.get("f_region") not in region_opts:
-            ss["f_region"] = "전체"
-        region = st.selectbox("지역", region_opts, key="f_region")
-    query = st.text_input("테마 검색", key="f_query", placeholder="매장, 테마, 장르로 검색", label_visibility="collapsed")
-
-    q = (query or "").strip().lower()
-    grouped: dict[str, list[dict]] = {}
-    for t in approved_themes:
-        info = _store_of(t)
-        if region != "전체" and _region_of(t) != region:
-            continue
-        haystack = " ".join(str(v or "") for v in (t.get("name"), info.get("name"), t.get("store_name"), t.get("genre"), t.get("note"), info.get("address"), info.get("district"))).lower()
-        if q and q not in haystack:
-            continue
-        grouped.setdefault(t.get("store_id") or "unknown", []).append(t)
-
-    if not ss.cart:
-        if st.button("대구 7테마 예시로 채워 보기", key="fill_example", icon=":material/auto_awesome:"):
-            for t in dataset.get("themes", []):
-                if t.get("status", "approved") == "approved" and t.get("region", "대구") in (None, "대구") and not str(t["id"]).startswith("custom_"):
-                    ss.cart[t["id"]] = {"theme": t, "pinned_date": None}
-            ss.result = None
-            st.rerun()
-
-    for sid, themes in grouped.items():
-        info = _store_of(themes[0])
-        st.markdown(f"#### {info.get('name') or sid}")
-        place = esc(info.get("address") or info.get("district") or "")
-        show_html(f'<div class="es-sub">{place} {booking_link(info.get("booking_url"))}</div>')
-        for t in themes:
-            tid = t["id"]
-            with st.container(horizontal=True, vertical_alignment="center", key=f"row_{tid}"):
-                tag = '<span class="es-tag">빡센 테마</span>' if t.get("tight") else ""
-                if tid in ss.temp_themes:
-                    tag += '<span class="es-tag">임시 등록</span>'
-                if tid in ss.cart:
-                    tag += '<span class="es-in">담음</span>'
-                facts = [f"{t.get('duration_min')}분", f"{t.get('min_players', '?')}~{t.get('max_players', '?')}인", price_text(t)]
-                show_html(f'<span class="es-name">{esc(t.get("name"))}</span>{tag}<div class="es-sub">{esc(" · ".join(facts))}</div>')
-                if tid in ss.cart:
-                    if st.button("빼기", key=f"rm_{tid}", type="tertiary", width=76):
-                        del ss.cart[tid]
-                        ss.result = None
-                        st.rerun()
-                elif st.button("담기", key=f"add_{tid}", width=76):
-                    ss.cart[tid] = {"theme": t, "pinned_date": None}
-                    ss.result = None
-                    st.rerun()
-        with st.expander("타임표와 안내"):
-            if info.get("note"):
-                st.caption(info["note"])
-            blocks = []
-            for t in themes:
-                rule = t.get("open_rule") or {}
-                extra = [t["genre"]] if t.get("genre") else []
-                if t.get("difficulty") is not None:
-                    extra.append(f"난이도 {t['difficulty']}")
-                if t.get("fear_level") is not None:
-                    extra.append("공포 없음" if int(t["fear_level"]) == 0 else f"공포 {t['fear_level']}")
-                extra.append(f"{rule.get('days_before', 14)}일 전 {rule.get('time', '00:00')} 예약 오픈")
-                blocks.append(
-                    f'<div class="es-open"><div>{esc(t.get("name"))}</div>{esc(", ".join(t.get("time_slots") or []))}'
-                    f'<div class="es-sub">{esc(" · ".join(extra))}</div><div class="es-sub">{esc(t.get("note") or "")}</div></div>'
-                )
-            show_html("".join(blocks))
-
-    if not grouped:
-        st.info("검색 결과가 없습니다. 아래에서 테마를 직접 등록할 수 있습니다.")
-
-    with st.expander("찾는 테마가 없나요? 직접 등록하기"):
-        st.caption("등록하면 지금 일정에 바로 쓸 수 있고, 운영진이 승인하면 모두에게 보입니다.")
-        with st.form("submission_form", clear_on_submit=False):
-            f1, f2 = st.columns(2)
-            f_store_name = f1.text_input("매장명 *", placeholder="예: 홍대 이스케이프")
-            f_region = f2.text_input("지역(시·구)", placeholder="예: 서울 마포구")
-            f1, f2, f3 = st.columns([2, 1.2, 1.2])
-            f_name = f1.text_input("테마명 *", placeholder="예: 미드나잇 라이브러리")
-            f_duration = f2.number_input("소요시간(분)", min_value=10, max_value=300, value=60, step=5)
-            f_price = f3.number_input("1인 가격(원)", min_value=0, max_value=500000, value=25000, step=1000)
-            f1, f2, f3 = st.columns(3)
-            f_min_p = f1.number_input("최소 인원", min_value=1, max_value=10, value=2)
-            f_max_p = f2.number_input("최대 인원", min_value=1, max_value=12, value=4)
-            f_genre = f3.text_input("장르(선택)", placeholder="예: 스릴러, 문제방")
-            f_slots = st.text_input("타임표 * (쉼표로 구분)", placeholder="예: 12:20, 13:50, 15:20, 16:50, 18:20, 19:50, 21:20, 22:50")
-            f1, f2, f3 = st.columns([1, 1, 1])
-            f_days_before = f1.number_input("예약 오픈 D-n", min_value=1, max_value=60, value=14)
-            f_open_time = f2.text_input("예약 오픈 시각 (HH:MM)", value="00:00")
-            f_genre2 = f3.selectbox("난이도(1~5, 모르면 미표기)", ["미표기", "1", "2", "3", "4", "5"])
-            f1, f2 = st.columns(2)
-            f_fear = f1.selectbox("공포도(0~5, 모르면 미표기)", ["미표기", "0", "1", "2", "3", "4", "5"])
-            f_tight = f2.checkbox("빡센 테마 (제한시간을 거의 다 씀)", value=False)
-            f_url = st.text_input("공식 예약 페이지 URL", placeholder="https://... ")
-            f_note = st.text_input("메모(선택)", placeholder="예: 지하 1층 방문, 1시간 내 입금 필수")
-            c1, c2 = st.columns(2)
-            f_temp = c1.checkbox("지금 일정에 바로 담기", value=True)
-            f_pending = c2.checkbox("운영진에게 제보하기", value=True)
-            submitted = st.form_submit_button("등록 / 제보하기", type="primary")
-
-        if submitted:
-            errors = []
-            if not f_store_name.strip():
-                errors.append("매장명을 입력해 주세요.")
-            if f_temp and not f_name.strip():
-                errors.append("임시 사용하려면 테마명을 입력해 주세요.")
-            slots_parsed: list[str] = []
-            if f_slots.strip():
-                for raw_slot in re.split(r"[,\s/]+", f_slots.strip()):
-                    if not raw_slot:
-                        continue
-                    try:
-                        slots_parsed.append(engine.format_clock(engine.parse_clock(raw_slot)))
-                    except ValueError:
-                        errors.append(f"타임표 '{raw_slot}'는 HH:MM 형식이 아닙니다.")
-                        break
-                slots_parsed = sorted(set(slots_parsed))
-            if f_temp and not slots_parsed:
-                errors.append("임시 사용하려면 타임표(예: 12:20, 13:50)를 입력해 주세요.")
-            try:
-                open_time_norm = engine.format_clock(engine.parse_clock(f_open_time))
-            except ValueError:
-                errors.append("예약 오픈 시각은 HH:MM 형식이어야 합니다.")
-                open_time_norm = "00:00"
-            if not f_pending and not f_temp and not f_url.strip():
-                errors.append("제보로 저장하려면 최소한 예약 페이지 URL 이 필요합니다.")
-
-            if f_url.strip() and not re.match(r"^https?://[^\s]+$", f_url.strip()):
-                errors.append("예약 페이지 URL 은 http:// 또는 https:// 로 시작해야 합니다.")
-
-            if errors:
-                for e in errors:
-                    st.error(e)
-            else:
-                seed_text = f"{f_store_name.strip()}|{f_name.strip()}|{int(f_duration)}"
-                sid = "custom_" + hashlib.md5(f_store_name.strip().encode("utf-8")).hexdigest()[:6]
-                tid = "custom_" + hashlib.md5(seed_text.encode("utf-8")).hexdigest()[:8]
-                theme = {
-                    "id": tid,
-                    "name": f_name.strip() or "(제목 미입력)",
-                    "store_id": sid,
-                    "store_name": f_store_name.strip(),
-                    "region": f_region.strip().split()[0] if f_region.strip() else "기타",
-                    "genre": f_genre.strip() or "미분류",
-                    "duration_min": int(f_duration),
-                    "min_players": int(f_min_p),
-                    "max_players": int(f_max_p),
-                    "price_per_person": int(f_price),
-                    "price_note": f"1인 {int(f_price):,}원 (사용자 제보)",
-                    "time_slots": slots_parsed,
-                    "open_rule": {"days_before": int(f_days_before), "time": open_time_norm},
-                    "booking_url": f_url.strip(),
-                    "note": f_note.strip() or "사용자 제보 테마",
-                    "difficulty": None if f_genre2 == "미표기" else int(f_genre2),
-                    "fear_level": None if f_fear == "미표기" else int(f_fear),
-                    "tight": bool(f_tight),
-                    "status": "pending",
-                    "source": "사용자 제보(운영진 검토 대기)",
-                    "store": {
-                        "id": sid,
-                        "name": f_store_name.strip(),
-                        "region": f_region.strip().split()[0] if f_region.strip() else "기타",
-                        "district": " ".join(f_region.strip().split()[1:]) or None,
-                        "address": f_region.strip() or None,
-                        "lat": None,
-                        "lng": None,
-                        "booking_url": f_url.strip(),
-                    },
-                }
-                msgs = []
-                if f_pending:
-                    try:
-                        store_obj.add_submission(theme, source_url=f_url.strip(), note=f_note.strip() or None)
-                        msgs.append("제보를 저장했습니다. 운영진 검토를 기다립니다.")
-                    except Exception as exc:  # noqa: BLE001
-                        st.error(f"제보 저장 오류: {exc}")
-                if f_temp:
-                    ss.temp_themes[tid] = theme
-                    ss.cart[tid] = {"theme": theme, "pinned_date": None}
-                    msgs.append(f"'{theme['name']}'을(를) 일정에 담았습니다.")
-                    ss.result = None
-                if msgs:
-                    ss.flash = " / ".join(msgs)
-                    st.rerun()
+def day_window(day: dict) -> tuple[str, str | None]:
+    """(시작 HH:MM, 종료 HH:MM 또는 None). 종료가 시작보다 이르면 다음 날 새벽."""
+    start = day["start"] or "08:00"
+    end = day["end"]
+    if end and engine.parse_clock(end) <= engine.parse_clock(start):
+        end = f"{int(end[:2]) + 24:02d}{end[2:]}"
+    return start, end
 
 
-    # ------------------------------------------------------------------ 날짜
-    st.subheader("날짜와 시간")
-    day_cols = st.columns(2)
-    for i in range(len(ss.days)):
-        day = ss.days[i]
-        uid = day["uid"]
-        with day_cols[i % 2].container(border=True):
-            with st.container(horizontal=True, vertical_alignment="bottom", key=f"dayhead_{uid}"):
-                day["date"] = st.date_input(f"{i + 1}일차", value=day["date"], key=f"day_date_{uid}", format="YYYY-MM-DD")
-                if len(ss.days) > 1 and st.button("", key=f"day_del_{uid}", icon=":material/delete:", help="이 날짜 삭제"):
-                    del ss.days[i]
-                    ss.result = None
-                    st.rerun()
-            with st.container(horizontal=True, key=f"daytime_{uid}"):
-                day["earliest"] = st.time_input("시작 가능", value=day["earliest"], key=f"day_earliest_{uid}", step=300)
-                day["latest"] = st.time_input("종료 제한", value=day["latest"], key=f"day_latest_{uid}", step=300)
-            day["next_day"] = st.checkbox("종료 시각은 다음 날 새벽", value=day.get("next_day", False), key=f"day_next_{uid}")
-    if st.button("날짜 추가", key="add_day", icon=":material/add:"):
-        last_date = ss.days[-1]["date"]
-        ss.days.append({"uid": uuid.uuid4().hex[:8], "date": last_date + timedelta(days=1), "earliest": time(10, 0), "latest": time(23, 0), "next_day": False})
+def window_text(day: dict) -> str:
+    if not day["start"] and not day["end"]:
+        return "하루 종일"
+    start, end = day_window(day)
+    late = bool(end) and int(end[:2]) >= 24
+    shown = f"{int(end[:2]) % 24:02d}{end[2:]}" if end else ""
+    return f"{day['start'] + '부터' if day['start'] else ''} {('다음 날 ' if late else '') + shown + '까지' if end else ''}".strip()
+
+
+def step_trip() -> None:
+    st.subheader("🗓️ 언제 가세요?")
+    saved = (ss.trip or {}).get("days") or []
+    n_saved = len(saved)
+    kind = st.radio("일정", TRIP_KINDS, index=min(max(n_saved, 1), 4) - 1, horizontal=True, key="trip_kind", label_visibility="collapsed")
+    n_days = TRIP_KINDS.index(kind) + 1
+    if kind == "더 길게":
+        n_days = st.number_input("몇 박인가요?", min_value=3, max_value=6, value=min(max(n_saved - 1, 3), 6), key="trip_nights") + 1
+    today = today_kst()
+    default = date.fromisoformat(saved[0]["date"]) if saved else today + timedelta(days=14)
+    start_day = st.date_input("첫날", value=max(default, today), min_value=today, key="trip_start", format="YYYY-MM-DD")
+
+    st.markdown("**⏰ 방탈출에 쓸 수 있는 시간**")
+    days = []
+    for i in range(n_days):
+        d = start_day + timedelta(days=i)
+        old = saved[i] if i < n_saved else {"start": None, "end": None}
+        with st.container(border=True):
+            free = st.checkbox(f"**{i + 1}일차 {engine.date_label_ko(d.isoformat())}** 하루 종일 괜찮아요", value=not (old["start"] or old["end"]), key=f"free_{i}")
+            start = end = None
+            if not free:
+                with st.container(horizontal=True, key=f"daytime_{i}"):
+                    to_time = lambda v: time(int(v[:2]) % 24, int(v[3:5])) if v else None  # noqa: E731
+                    start = st.time_input("시작", value=to_time(old["start"]), key=f"start_{i}", step=600)
+                    end = st.time_input("끝", value=to_time(old["end"]), key=f"end_{i}", step=600)
+                st.caption("비워 두면 테마 시간에 맞춥니다. 끝이 시작보다 이르면 다음 날 새벽으로 봅니다.")
+            days.append({"date": d.isoformat(), "start": start.strftime("%H:%M") if start else None, "end": end.strftime("%H:%M") if end else None})
+
+    st.markdown("**🎚️ 어떤 일정이 좋으세요?**")
+    style = st.radio(
+        "스타일",
+        list(STYLE_LABELS),
+        index=list(STYLE_LABELS).index((ss.trip or {}).get("style") or "tight"),
+        format_func=STYLE_LABELS.get,
+        captions=["쉬는 시간을 줄이고 테마를 이어서 합니다.", "테마 사이에 25분 이상 쉬고, 하루에 몰리지 않게 나눕니다."],
+        key="trip_style",
+        label_visibility="collapsed",
+    )
+    if st.button("다음: 테마 고르기 ➡️", type="primary", width="stretch", key="trip_next"):
+        ss.trip = {"days": days, "style": style}
+        ss.editing = False
         ss.result = None
+        for item in ss.cart.values():
+            if item["day"] and item["day"] > len(days):
+                item["day"] = None
         st.rerun()
 
-    # ------------------------------------------------------------------ 조건
-    st.subheader("조건")
-    o1, o2 = st.columns(2)
-    players = o1.number_input("인원", min_value=1, max_value=10, value=2, step=1, key="opt_players")
-    mode = o2.selectbox("이동 수단", list(MODE_LABELS), format_func=MODE_LABELS.get, key="opt_mode")
-    meals_on = st.checkbox("식사 시간 비워 두기", key="opt_meals", value=False)
-    lunch_min, dinner_min = 0, 0
-    if meals_on:
-        m1, m2 = st.columns(2)
-        l_on = m1.checkbox("점심 (11:30~14:30)", value=True, key="opt_lunch_on")
-        l_choice = m1.selectbox("점심 시간", MEAL_CHOICES, index=2, key="opt_lunch_min", format_func=lambda v: f"{v}분", disabled=not l_on)
-        d_on = m2.checkbox("저녁 (17:00~20:30)", value=True, key="opt_dinner_on")
-        d_choice = m2.selectbox("저녁 시간", MEAL_CHOICES, index=2, key="opt_dinner_min", format_func=lambda v: f"{v}분", disabled=not d_on)
-        lunch_min = int(l_choice) if l_on else 0
-        dinner_min = int(d_choice) if d_on else 0
 
-    with st.expander("세부 조건"):
-        slack_min = st.slider("패기 허용 (분)", min_value=0, max_value=20, value=0, step=1, key="opt_slack", help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 0이면 겹치지 않습니다.")
-        slack_skip_tight = st.checkbox("빡센 테마에는 패기를 적용하지 않기", value=True, key="opt_skip_tight")
-        prefer_same_store = st.checkbox("같은 매장 테마를 이어서 배치", value=True, key="opt_prefer_same")
-        tight_gap_min = st.number_input("빡센 테마 앞뒤 휴식 (분)", min_value=0, max_value=60, value=0, step=5, key="opt_tight_gap")
-        max_plans = st.selectbox("보여줄 플랜 수", [3, 4, 5], index=0, key="opt_max_plans")
+def trip_summary() -> None:
+    days = ss.trip["days"]
+    lines = "".join(f'<div class="es-sub">📅 {esc(engine.date_label_ko(d["date"]))} {esc(window_text(d))}</div>' for d in days)
+    title = "당일치기" if len(days) == 1 else f"{len(days) - 1}박 {len(days)}일"
+    with st.container(horizontal=True, vertical_alignment="center", key="row_trip"):
+        show_html(f'<span class="es-name">🗓️ {title}</span> <span class="es-sub">{esc(STYLE_LABELS[ss.trip["style"]].replace("이 좋아요", ""))}</span>{lines}')
+        if st.button("✏️ 수정", key="trip_edit", width=84):
+            ss.editing = True
+            st.rerun()
 
-    if ss.cart:
-        with st.expander("특정 날짜에 할 테마 정하기"):
-            day_choices = ["__none__"] + list(dict.fromkeys(_date_str(d["date"]) for d in ss.days))
-            for tid, item in ss.cart.items():
-                pin_key = f"pin_{tid}"
-                if ss.get(pin_key) not in day_choices:
-                    ss[pin_key] = item.get("pinned_date") if item.get("pinned_date") in day_choices else "__none__"
-                pin_choice = st.selectbox(item["theme"].get("name") or tid, day_choices, key=pin_key, format_func=lambda v: "날짜 상관없음" if v == "__none__" else engine.date_label_ko(v))
-                item["pinned_date"] = None if pin_choice == "__none__" else pin_choice
 
-    names = ", ".join(str(i["theme"].get("name")) for i in ss.cart.values())
-    show_html(f'<b>담은 테마 {len(ss.cart)}개</b><div class="es-sub">{esc(names) or "위에서 테마를 먼저 담아 주세요."}</div>')
-    run_clicked = st.button("최적 플랜 찾기", type="primary", width="stretch", key="run_btn", disabled=not ss.cart)
+# ---------------------------------------------------------------------------
+# 2단계: 지역 → 매장 → 테마
+# ---------------------------------------------------------------------------
+def trip_dates() -> list[date]:
+    return [date.fromisoformat(d["date"]) for d in ss.trip["days"]]
 
-    # ------------------------------------------------------------------ 실행
-    if run_clicked:
-        if not ss.cart:
-            st.warning("장바구니가 비어 있습니다. 먼저 테마를 담아 주세요.")
-        else:
-            try:
-                days_payload = build_days_payload(ss.days)
-                options = engine.ScheduleOptions(
-                    slack_min=int(slack_min),
-                    slack_skip_tight=bool(slack_skip_tight),
-                    tight_gap_min=int(tight_gap_min),
-                    prefer_same_store=bool(prefer_same_store),
-                    mode=mode,
-                    players=int(players),
-                    lunch_minutes=int(lunch_min),
-                    dinner_minutes=int(dinner_min),
-                    max_plans=int(max_plans),
-                    time_limit_s=2.5,
-                )
-                ds_now = current_dataset(store_obj)
-                selected = [
-                    {"theme_id": tid, "theme": item["theme"], "pinned_date": item.get("pinned_date")}
-                    for tid, item in ss.cart.items()
-                ]
-                resolver = api_clients.build_travel_time_fn(dataset=ds_now, storage=store_obj, secrets=secrets)
-                with st.spinner("최적 플랜을 계산하는 중…"):
-                    res = engine.schedule(selected, days_payload, dataset=ds_now, options=options, travel_time_fn=resolver)
-                # 독립 검증(하드 제약 위반 0건 확인) 결과를 플랜에 붙여 둔다
-                if res.get("ok"):
-                    for plan in res["plans"]:
-                        plan["_violations"] = engine.validate_plan(plan, ds_now, travel_time_fn=resolver)
-                ss.result = res
-                ss.result_dataset = ds_now
-            except Exception as exc:  # noqa: BLE001
+
+def saved_themes(store_id: str) -> list[dict]:
+    return [t for t in approved_themes if t.get("store_id") == store_id]
+
+
+def load_many(store_ids: list[str]) -> dict[str, tuple[list[dict], list[str]]]:
+    jobs = [(stores_by_id[sid], saved_themes(sid)) for sid in store_ids if sid in stores_by_id]
+    return timetable.load_stores(jobs, trip_dates(), today_kst())
+
+
+def slots_html(theme: dict) -> str:
+    rows = []
+    for d in ss.trip["days"]:
+        src = (theme.get("slot_source") or {}).get(d["date"], {"kind": "saved"})
+        slots = (theme.get("time_slots_by_date") or {}).get(d["date"], theme.get("time_slots") or [])
+        note = {
+            "live": "🟢 예약 가능",
+            "reference": f"🕒 {engine.date_label_ko(src['source_date'])} 기준" if src.get("source_date") else "",
+            "saved": "📋 저장된 시간표",
+            "closed": "운영 안 함",
+        }[src["kind"]]
+        body = ", ".join(slots) if slots else ("마감" if src["kind"] == "live" else "-")
+        rows.append(f'<div class="es-slots"><b>{esc(engine.date_label_ko(d["date"]))}</b><span class="es-sub">{esc(note)}</span><br>{esc(body)}</div>')
+    return "".join(rows)
+
+
+def store_card(store: dict) -> None:
+    sid = store["id"]
+    picked = sum(1 for c in ss.cart.values() if c["store_id"] == sid)
+    is_open = ss.open_store == sid
+    label = f"{'🔽' if is_open else '🏠'} {store['name']}" + (f"  ·  {picked}개 담음" if picked else "")
+    if st.button(label, key=f"store_{sid}", width="stretch"):
+        ss.open_store = None if is_open else sid
+        st.rerun()
+    if not is_open:
+        return
+    show_html(f'<div class="es-sub">📍 {esc(store.get("address") or "주소 미확인")} {booking_link(store.get("booking_url"))}</div>')
+    with st.spinner("🔄 매장 시간표를 불러오는 중입니다"):
+        themes, errors = load_many([sid]).get(sid, ([], []))
+    if errors:
+        st.warning(errors[0] + (" 저장된 시간표로 보여 드립니다." if themes else ""))
+    if not themes:
+        st.info("불러온 테마가 없습니다. 예약 페이지에서 직접 확인해 주세요.")
+    for t in themes:
+        tid = t["id"]
+        with st.container(horizontal=True, vertical_alignment="center", key=f"row_{tid}"):
+            tag = '<span class="es-tag">🔥 빡센 테마</span>' if t.get("tight") else ""
+            if tid in ss.cart:
+                tag += '<span class="es-in">✅ 담음</span>'
+            facts = [f"⏱️ {t.get('duration_min')}분", f"👥 {t.get('min_players') or '?'}~{t.get('max_players') or '?'}인", f"💰 {price_text(t)}"]
+            if t.get("genre"):
+                facts.append(f"🎭 {t['genre']}")
+            if t.get("fear_level") is not None:
+                facts.append(f"👻 공포 {t['fear_level']:g}" if t["fear_level"] else "🙂 공포 없음")
+            show_html(f'<span class="es-name">{esc(t.get("name"))}</span>{tag}<div class="es-sub">{esc(" · ".join(f.replace(" ", NBSP) for f in facts))}</div>{slots_html(t)}')
+            if tid in ss.cart:
+                if st.button("빼기", key=f"rm_{tid}", type="tertiary", width=76):
+                    del ss.cart[tid]
+                    ss.result = None
+                    st.rerun()
+            elif st.button("➕ 담기", key=f"add_{tid}", width=92):
+                ss.cart[tid] = {"store_id": sid, "name": t["name"], "day": None}
                 ss.result = None
-                st.error(f"스케줄 계산 오류: {exc}")
+                st.rerun()
 
-    # ------------------------------------------------------------------ 결과
-    result = ss.get("result")
-    if result and not result.get("ok"):
-        st.subheader("조건에 맞는 일정이 없습니다")
+
+@st.cache_resource(show_spinner=False)
+def ai_budget() -> dict:
+    return {"day": None, "used": 0}
+
+
+def ai_key() -> str:
+    """하루 전체 호출 한도 안에서만 키를 내준다."""
+    key = str(secrets.get("GEMINI_API_KEY") or "").strip()
+    budget = ai_budget()
+    if budget["day"] != today_kst():
+        budget.update(day=today_kst(), used=0)
+    if not key or budget["used"] >= MAX_AI_PER_DAY:
+        return ""
+    budget["used"] += 1
+    return key
+
+
+def apply_request(text: str, region: str | None) -> None:
+    """자연어 요청을 해석해 장바구니와 조건에 반영한다."""
+    region = region or timetable.guess_region(text)
+    if region not in regions:
+        ss.ask_note = ("warning", "📍 지역을 먼저 골라 주세요. 요청에 지역 이름을 함께 적어도 됩니다.")
+        return
+    if ss.counts["ask"] >= MAX_ASKS:
+        ss.ask_note = ("warning", "이번 접속에서 쓸 수 있는 요청 횟수를 넘었습니다. 아래에서 직접 골라 주세요.")
+        return
+    ss.counts["ask"] += 1
+    ss.next_region = region
+    loaded = load_many([x["id"] for x in stores_in(region)])
+    themes = {t["id"]: (sid, t) for sid, (items, _) in loaded.items() for t in items}
+    catalog = [
+        {"id": tid, "name": t["name"], "store": stores_by_id[sid]["name"], "genre": t.get("genre"), "min": t.get("duration_min"), "fear": t.get("fear_level"), "level": t.get("difficulty")}
+        for tid, (sid, t) in themes.items()
+    ]
+    intent, source = llm.parse_request(text, catalog, [d["date"] for d in ss.trip["days"]], ai_key(), str(secrets.get("GEMINI_MODEL") or "") or None)
+
+    done = []
+    for tid in intent["exclude_ids"]:
+        if ss.cart.pop(tid, None):
+            done.append(f"➖ {themes[tid][1]['name']} 빼기")
+    for tid in intent["theme_ids"]:
+        day = intent["pins"].get(tid)
+        ss.cart[tid] = {"store_id": themes[tid][0], "name": themes[tid][1]["name"], "day": day}
+        done.append(f"🎫 {themes[tid][1]['name']}" + (f" ({day}일차)" if day else ""))
+    if intent["players"]:
+        ss.opt_players = intent["players"]
+        done.append(f"👥 {intent['players']}명")
+    if intent["mode"]:
+        ss.opt_mode = intent["mode"]
+        done.append(MODE_LABELS[intent["mode"]])
+    for meal, name in (("lunch", "점심"), ("dinner", "저녁")):
+        if intent[meal] is not None:
+            ss[f"opt_{meal}"] = intent[meal]
+            done.append(f"🍽️ {name} " + ("챙기기" if intent[meal] else "건너뛰기"))
+    if intent["style"]:
+        ss.trip["style"] = intent["style"]
+        done.append(STYLE_LABELS[intent["style"]].replace("이 좋아요", ""))
+    for day, window in intent["windows"].items():
+        target = ss.trip["days"][day - 1]
+        target.update({k: v for k, v in window.items() if v})
+        done.append(f"⏰ {day}일차 {window_text(target)}")
+    ss.result = None
+    if done:
+        ss.ask_note = ("success", "이렇게 이해했어요: " + ", ".join(x.replace(" ", NBSP) for x in done))
+    else:
+        ss.ask_note = ("warning", "요청에서 테마나 조건을 찾지 못했습니다. 테마 이름을 정확히 적거나 아래에서 골라 주세요.")
+    extra = []
+    if intent["unknown"]:
+        extra.append("찾지 못한 이름: " + ", ".join(intent["unknown"]))
+    if source not in ("ai", "rules"):
+        extra.append(source + " 간단한 표현만 해석했습니다.")
+    ss.ask_extra = " ".join(extra)
+
+
+def stores_in(region: str) -> list[dict]:
+    items = [x for x in dataset.get("stores", []) if (x.get("region") or "기타") == region]
+    return sorted(items, key=lambda x: str(x.get("name")))
+
+
+def step_pick() -> None:
+    st.subheader("📍 어디서 하세요?")
+    if ss.get("next_region"):
+        ss.region = ss.pop("next_region")
+    if ss.get("region") not in regions:
+        ss.region = None
+    region = st.pills("지역", regions, key="region", label_visibility="collapsed")
+
+    st.subheader("💬 말로 한 번에 고르기")
+    with st.form("ask_form", border=False):
+        text = st.text_area(
+            "요청",
+            key="ask_text",
+            max_chars=llm.MAX_INPUT,
+            height=100,
+            placeholder="예: 대구 서울이스케이프룸 접견이랑 만찬, 지구별 잉카 하고 싶어. 잉카는 첫날에. 저녁은 꼭 먹고 2명이서 택시로 다닐래.",
+            label_visibility="collapsed",
+        )
+        asked = st.form_submit_button("✨ 이대로 골라 줘", type="primary")
+    if not secrets.get("GEMINI_API_KEY"):
+        st.caption("지금은 테마 이름, 인원, 식사, 시간처럼 간단한 표현만 알아듣습니다.")
+    else:
+        st.caption("입력한 글은 해석을 위해 Google Gemini로 보내집니다. 개인정보는 적지 마세요.")
+    if asked and text.strip():
+        with st.spinner("💭 매장 시간표를 확인하고 요청을 읽는 중입니다"):
+            apply_request(text, region)
+        st.rerun()
+    if ss.get("ask_note"):
+        level, message = ss.ask_note
+        getattr(st, level)(message)
+        if ss.get("ask_extra"):
+            st.caption(ss.ask_extra)
+
+    st.subheader("🏠 매장에서 고르기")
+    if not region:
+        st.info("위에서 지역을 고르면 매장이 나옵니다.")
+    else:
+        for store in stores_in(region):
+            store_card(store)
+    register_store()
+
+
+# ---------------------------------------------------------------------------
+# 매장 등록 (URL 또는 이름만)
+# ---------------------------------------------------------------------------
+def save_store_request(name: str, url: str, store: dict | None = None, themes: list[dict] | None = None) -> bool:
+    payload = {"type": "store", "name": name, "store_name": name, "region": (store or {}).get("region"), "store": store, "themes": themes or []}
+    try:
+        store_obj.add_submission(payload, source_url=url)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[app] 매장 제보 저장 실패: {type(exc).__name__}: {exc}")
+        return False
+
+
+def lookup_store(query: str) -> None:
+    ss.lookup = None
+    if ss.counts["lookup"] >= MAX_LOOKUPS:
+        ss.lookup_note = ("warning", "이번 접속에서 등록할 수 있는 횟수를 넘었습니다.")
+        return
+    ss.counts["lookup"] += 1
+    flat = re.sub(r"\s", "", query)
+    known = [x for x in dataset.get("stores", []) if len(flat) >= 2 and flat in re.sub(r"\s", "", str(x.get("name")))]
+    if known:
+        ss.lookup_note = ("info", "이미 등록된 매장입니다: " + ", ".join(f"{x['name']} ({x.get('region')})" for x in known[:5]))
+        return
+    is_url = bool(re.match(r"^(https?://)?[^\s/]+\.[^\s/]{2,}(/\S*)?$", query))
+    url = query if is_url else ""
+    try:
+        if not url:
+            key = ai_key()
+            url = (llm.find_store_url(query, key) if key else "") or ""
+            if not url:
+                save_store_request(query, "")
+                ss.lookup_note = ("warning", "이름만으로 공식 홈페이지를 찾지 못해 운영진에게 전달했습니다. 홈페이지 주소를 넣으면 바로 쓸 수 있습니다.")
+                return
+        found = timetable.inspect_url(url)
+        if found["kind"] == "text":
+            key = ai_key()
+            found["themes"] = llm.extract_themes(found["text"], key) if key and len(found["text"]) > 100 else []
+            found["branches"] = []
+            if not found["themes"]:
+                save_store_request(found["name"] if is_url else query, found["url"])
+                ss.lookup_note = ("warning", "이 홈페이지에서는 시간표를 자동으로 읽지 못했습니다. 운영진에게 전달했습니다.")
+                return
+        if not is_url:
+            found["name"] = query
+        ss.lookup = found
+        ss.lookup_note = None
+    except (timetable.TimetableError, llm.LLMError) as exc:
+        saved = save_store_request(query, url if is_url else "")
+        ss.lookup_note = ("warning", str(exc) + (" 운영진에게 전달했습니다." if saved else ""))
+
+
+def add_store(found: dict, branch: dict | None, region: str) -> None:
+    name = found["name"] + (f" {branch['name']}" if branch else "")
+    is_eve = found["kind"] == "eve"
+    branch_id = branch["id"] if branch else (found.get("branch") or "1")
+    seed = f"{found['base']}|{branch_id if is_eve else name}"
+    for x in dataset.get("stores", []):
+        sync = x.get("sync") or {}
+        if is_eve and sync.get("base") == found["base"] and str(sync.get("branch")) == str(branch_id):
+            ss.lookup, ss.lookup_note = None, ("info", f"이미 등록된 매장입니다: {x['name']}")
+            ss.next_region, ss.open_store = x.get("region"), x["id"]
+            return
+    store = {
+        "id": "store_" + hashlib.sha256(seed.encode()).hexdigest()[:10],
+        "name": name[:60],
+        "region": region,
+        "district": None,
+        "address": None,
+        "lat": None,
+        "lng": None,
+        "booking_url": f"{found['base']}/reservation?branch={branch_id}" if is_eve else found["url"],
+        "sync": {"kind": "eve", "base": found["base"], "branch": branch_id} if is_eve else None,
+    }
+    if is_eve:
+        themes, errors = timetable.load_store(store, [], trip_dates(), today_kst())
+        if not themes:
+            ss.lookup_note = ("warning", errors[0] if errors else "시간표를 찾지 못했습니다.")
+            return
+    else:
+        day = {"kind": "reference", "source_date": today_kst().isoformat(), "themes": found["themes"]}
+        themes = timetable.merge_themes(store, [], {today_kst().isoformat(): day})
+        for t in themes:
+            t.pop("time_slots_by_date"), t.pop("slot_source")
+        if not themes:
+            ss.lookup_note = ("warning", "테마 소요 시간을 찾지 못해 등록하지 못했습니다.")
+            return
+    keep = [{k: v for k, v in t.items() if k not in ("time_slots_by_date", "slot_source")} for t in themes]
+    ss.temp_stores[store["id"]] = store
+    ss.temp_themes.update({t["id"]: t for t in keep})
+    saved = save_store_request(store["name"], store["booking_url"], store, keep)
+    ss.lookup = None
+    ss.lookup_note = ("success", f"🎉 {store['name']}의 테마 {len(keep)}개를 불러왔습니다. " + ("운영진이 승인하면 모두에게 보입니다." if saved else "지금 일정에만 쓸 수 있습니다."))
+    ss.next_region, ss.open_store = region, store["id"]
+
+
+def register_store() -> None:
+    with st.expander("🙋 찾는 매장이 없나요?", expanded=bool(ss.get("lookup") or ss.get("lookup_note"))):
+        with st.form("store_form", border=False):
+            query = st.text_input("매장 홈페이지 주소 또는 매장 이름", key="store_query", max_chars=300, placeholder="예: https://www.매장주소.com/reservation")
+            go = st.form_submit_button("🔎 찾아서 추가")
+        st.caption("매장 공식 홈페이지에서 테마와 시간표를 읽어 옵니다. 자동 조회를 막아 둔 매장은 운영진에게 전달합니다.")
+        if go and query.strip():
+            with st.spinner("🔎 매장 홈페이지를 확인하는 중입니다"):
+                lookup_store(query.strip())
+            st.rerun()
+        if ss.get("lookup_note"):
+            level, message = ss.lookup_note
+            getattr(st, level)(message)
+        found = ss.get("lookup")
+        if found:
+            show_html(f'<b>{esc(found["name"])}</b> <span class="es-sub">{esc(found["base"])}</span>')
+            branches = found.get("branches") or []
+            branch = None
+            if branches:
+                ids = [b["id"] for b in branches]
+                branch = st.selectbox("지점", branches, index=ids.index(found["branch"]) if found.get("branch") in ids else 0, format_func=lambda b: b["name"], key="lookup_branch")
+            options = list(dict.fromkeys(regions + list(timetable.REGION_HINTS) + ["기타"]))
+            guess = timetable.guess_region(f"{branch['name'] if branch else ''} {found['name']}")
+            region = st.selectbox("지역", options, index=options.index(guess) if guess in options else None, placeholder="지역을 골라 주세요", key=f"lookup_region_{branch['id'] if branch else ''}")
+            if st.button("➕ 이 매장 추가", type="primary", key="store_add", disabled=not region):
+                with st.spinner("🔄 시간표를 불러오는 중입니다"):
+                    add_store(found, branch, region)
+                st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# 3단계: 조건 · 계산
+# ---------------------------------------------------------------------------
+def step_options() -> None:
+    st.subheader(f"🧺 담은 테마 {len(ss.cart)}개")
+    if not ss.cart:
+        st.caption("아직 담은 테마가 없습니다.")
+    n_days = len(ss.trip["days"])
+    for tid, item in list(ss.cart.items()):
+        with st.container(horizontal=True, vertical_alignment="center", key=f"row_cart_{tid}"):
+            store = stores_by_id.get(item["store_id"]) or {}
+            show_html(f'<span class="es-name">{esc(item["name"])}</span><div class="es-sub">{esc(store.get("name"))}</div>')
+            if n_days > 1:
+                key = f"pin_{tid}"
+                ss[key] = item["day"] or 0
+                item["day"] = st.selectbox("날짜", range(n_days + 1), key=key, format_func=lambda v: f"{v}일차" if v else "아무 날", label_visibility="collapsed", width=104, on_change=lambda t=tid: _set_pin(t)) or None
+            if st.button("🗑️", key=f"del_{tid}", type="tertiary", help="빼기"):
+                del ss.cart[tid]
+                ss.result = None
+                st.rerun()
+
+    st.subheader("⚙️ 조건")
+    ss.setdefault("opt_players", 2)
+    ss.setdefault("opt_mode", "transit")
+    c1, c2 = st.columns(2)
+    c1.number_input("👥 인원", min_value=1, max_value=10, step=1, key="opt_players")
+    c2.selectbox("이동 수단", list(MODE_LABELS), format_func=MODE_LABELS.get, key="opt_mode")
+    c1, c2 = st.columns(2)
+    c1.checkbox("🍚 점심 시간 비우기", key="opt_lunch")
+    c2.checkbox("🍽️ 저녁 시간 비우기", key="opt_dinner")
+    with st.expander("🔧 세부 조건"):
+        st.selectbox("식사 시간", [30, 45, 60, 90], index=2, format_func=lambda v: f"{v}분", key="opt_meal_min")
+        st.slider("패기 허용 (분)", 0, 20, 0, key="opt_slack", help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 빡센 테마에는 적용하지 않습니다.")
+        st.selectbox("보여줄 플랜 수", [3, 4, 5], key="opt_max_plans")
+    if st.button("🔍 최적 플랜 찾기", type="primary", width="stretch", key="run_btn", disabled=not ss.cart):
+        with st.spinner("🧩 일정을 맞추는 중입니다"):
+            run_schedule()
+
+
+def _set_pin(tid: str) -> None:
+    if tid in ss.cart:
+        ss.cart[tid]["day"] = ss[f"pin_{tid}"] or None
+        ss.result = None
+
+
+def run_schedule() -> None:
+    days = ss.trip["days"]
+    loaded = load_many(list(dict.fromkeys(c["store_id"] for c in ss.cart.values())))
+    current = {t["id"]: t for items, _ in loaded.values() for t in items}
+    missing = [c["name"] for tid, c in ss.cart.items() if tid not in current]
+    selected = [{"theme_id": tid, "theme": current[tid], "pinned_date": days[c["day"] - 1]["date"] if c["day"] else None} for tid, c in ss.cart.items() if tid in current]
+    if not selected:
+        ss.result = {"ok": False, "diagnostics": {"reason": "담은 테마의 시간표를 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요."}}
+        return
+    ds = {**dataset, "themes": list(current.values())}
+    resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
+    base = dict(
+        slack_min=ss.opt_slack, mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
+        lunch_minutes=ss.opt_meal_min if ss.opt_lunch else 0, dinner_minutes=ss.opt_meal_min if ss.opt_dinner else 0,
+    )
+    variants: list[tuple[dict, str]] = [({}, "")]
+    if ss.trip["style"] == "relaxed":
+        per_day = -(-len(selected) // len(days))
+        variants = [
+            ({"min_gap_min": 25, "max_themes_per_day": per_day}, ""),
+            ({"min_gap_min": 25}, "하루에 고르게 나누면 맞는 일정이 없어, 25분 휴식만 지켰습니다."),
+            ({"min_gap_min": 10}, "25분씩 쉬는 일정이 없어, 휴식을 10분으로 줄였습니다."),
+            ({}, "여유로운 일정이 나오지 않아, 쉬는 시간 없이 맞췄습니다."),
+        ]
+    # 종료 시각을 비운 날은 이른 마감부터 시도해 필요 이상으로 늦어지지 않게 한다
+    open_ended = any(not d["end"] for d in days)
+    result: dict = {}
+    for extra, note in variants:
+        for limit in ("23:00", "25:00", "28:00") if open_ended else ("23:00",):
+            payload = []
+            for d in days:
+                start, end = day_window(d)
+                if not end:
+                    end = limit if engine.parse_clock(limit) - engine.parse_clock(start) >= 60 else "28:00"
+                payload.append({"date": d["date"], "earliest": start, "latest": end})
+            result = engine.schedule(selected, payload, dataset=ds, options=engine.ScheduleOptions(**base, **extra), travel_time_fn=resolver)
+            if result.get("ok"):
+                break
+        if result.get("ok"):
+            if note:
+                result.setdefault("warnings", []).append("🌿 " + note)
+            break
+    refs: dict[str, list[str]] = {}
+    for plan in result.get("plans") or []:
+        plan["_violations"] = engine.validate_plan(plan, ds, travel_time_fn=resolver)
+        plan["_live"] = []
+        for d in plan["days"]:
+            for b in d["themes"]:
+                src = (current[b["theme_id"]].get("slot_source") or {}).get(d["date"], {})
+                if src.get("kind") == "live":
+                    plan["_live"].append(b["theme_id"])
+    for s_ in selected:
+        for d, src in (s_["theme"].get("slot_source") or {}).items():
+            if src["kind"] == "reference":
+                refs.setdefault(f"{engine.date_label_ko(d)}은 {engine.date_label_ko(src['source_date'])} 시간표", []).append(s_["theme"]["name"])
+    result["_refs"] = sorted(refs)
+    if missing:
+        result.setdefault("warnings", []).append("지금 예약 페이지에 없는 테마는 뺐습니다: " + ", ".join(missing))
+    if any(timetable.is_holiday(date.fromisoformat(d["date"])) for d in days):
+        result.setdefault("warnings", []).append("공휴일이 들어 있습니다. 매장이 다른 시간표를 쓸 수 있으니 확인하세요.")
+    ss.result = result
+
+
+def show_result() -> None:
+    result = ss.result
+    if not result:
+        return
+    if not result.get("ok"):
+        st.subheader("😢 조건에 맞는 일정이 없습니다")
         diag = result.get("diagnostics") or {}
         if diag.get("reason"):
             st.error(diag["reason"])
@@ -636,32 +816,50 @@ with tab1:
             st.markdown(f"- **{inf['name']}**: {inf['reason']}")
         for w in result.get("warnings") or []:
             st.warning(w)
-        if diag.get("suggestions"):
-            st.markdown("**이렇게 바꿔 보세요**")
-            for tip in diag["suggestions"]:
-                st.markdown(f"- {tip}")
-    elif result:
-        plans = result["plans"]
-        st.subheader(f"추천 플랜 {len(plans)}개")
-        for w in result.get("warnings") or []:
-            st.warning(w)
-        rows = []
-        for plan in plans:
-            ends = ", ".join(f"{d['date_label']} {d['end']}" for d in plan["days"] if d["themes"])
-            rows.append(f'<div class="es-line"><div><b>{esc(plan["label"])}</b><div class="es-sub">{esc(ends)} 종료</div></div><div>대기 {plan["total_wait_min"]:.0f}분<div class="es-sub">{plan["total_cost"]:,}원</div></div></div>')
-        show_html("".join(rows))
-        for pt, plan in zip(st.tabs([plan["label"] for plan in plans]), plans):
-            with pt:
-                render_plan(plan, ss.get("result_dataset") or dataset)
+        st.markdown("**이렇게 바꿔 보세요**\n- 테마를 하나 빼거나 날짜 지정을 풀기\n- 1단계에서 시간을 넓히거나 하루 늘리기\n- 식사 시간 비우기를 끄기")
+        return
+    plans = result["plans"]
+    st.subheader(f"🏆 추천 플랜 {len(plans)}개")
+    for w in result.get("warnings") or []:
+        st.warning(w)
+    if result.get("_refs"):
+        st.info("🕒 아직 예약이 열리지 않은 날은 같은 요일 시간표로 계산했습니다. 예약이 열리면 다시 확인하세요. (" + ", ".join(result["_refs"]) + ")")
+    rows = []
+    for plan in plans:
+        ends = ", ".join(f"{d['date_label']} {d['end']}" for d in plan["days"] if d["themes"])
+        rows.append(f'<div class="es-line"><div><b>{esc(plan["label"])}</b><div class="es-sub">{esc(ends)} 종료</div></div><div>⏳ 대기 {plan["total_wait_min"]:.0f}분</div></div>')
+    show_html("".join(rows))
+    for pt, plan in zip(st.tabs([plan["label"] for plan in plans]), plans):
+        with pt:
+            render_plan(plan, dataset)
 
-    with st.expander("사용법과 데이터 출처"):
+
+# ---------------------------------------------------------------------------
+# 화면
+# ---------------------------------------------------------------------------
+regions = sorted({x.get("region") or "기타" for x in dataset.get("stores", [])})
+st.markdown(CSS, unsafe_allow_html=True)
+st.title("🔐 연방 스케줄러")
+st.markdown("날짜와 하고 싶은 방탈출을 알려 주시면, 시간표와 이동시간을 맞춰 일정을 짜 드립니다.")
+
+tab1, tab2, tab3 = st.tabs(["🗓️ 일정 짜기", "📦 제보·데이터 현황", "🔐 운영진"])
+
+with tab1:
+    if ss.editing or not ss.trip:
+        step_trip()
+    else:
+        trip_summary()
+        step_pick()
+        step_options()
+        show_result()
+    with st.expander("ℹ️ 사용법과 데이터 출처"):
         st.markdown(
             """
-- **패기**는 테마를 일찍 끝내고 다음 테마와 조금 겹치게 잡는 시간입니다.
-- **빡센 테마**는 제한시간을 거의 다 쓰는 테마입니다. 기본으로 패기를 적용하지 않습니다.
-- 일정은 AI가 추측하지 않고 스케줄링 알고리즘으로 계산합니다.
-- 테마 정보는 2026-12-30에 공식 예약 페이지에서 확인한 평일 기준입니다. 예약 전에 공식 페이지에서 한 번 더 확인하세요.
-- 다른 방탈출 서비스의 데이터를 자동 수집하지 않습니다. 직접 확인한 정보와 이용자 제보로 만듭니다.
+- 🟢 **예약 가능**: 매장 예약 페이지에서 지금 비어 있는 시각입니다. 30분마다 새로 확인합니다.
+- 🕒 **같은 요일 기준**: 아직 예약이 열리지 않은 날은 열려 있는 같은 요일의 시간표를 씁니다.
+- 📋 **저장된 시간표**: 자동 조회를 허용하지 않는 매장은 사람이 확인해 둔 시간표를 씁니다.
+- 일정 계산은 AI가 아니라 스케줄링 알고리즘이 합니다. AI는 말로 쓴 요청을 읽는 데만 씁니다.
+- 매장 공식 예약 페이지만 이용자가 열 때 조회하고, 매장의 자동 접근 규칙(robots.txt)을 지킵니다.
 """
         )
 
@@ -669,7 +867,8 @@ with tab1:
 # TAB 2 · 제보·데이터 현황
 # ===========================================================================
 with tab2:
-    st.subheader("데이터 현황")
+    st.subheader("📦 데이터 현황")
+    all_stores = [x for x in dataset.get("stores", []) if x["id"] not in ss.temp_stores]
     official = [t for t in store_obj.dataset().get("themes", []) if t.get("status", "approved") == "approved"]
     try:
         submissions_all = store_obj.list_submissions()
@@ -681,10 +880,10 @@ with tab2:
     show_html(
         stats_html(
             [
-                ("승인 테마", f"{len(official)}개"),
-                ("매장", f"{len({t.get('store_id') for t in official})}곳"),
-                ("검토 대기", f"{pending_count}건"),
-                ("저장소", "Supabase 실DB" if store_obj.mode == "supabase" else "로컬 JSON"),
+                ("🏠 매장", f"{len(all_stores)}곳"),
+                ("🔄 시간표 자동", f"{sum(1 for x in all_stores if (x.get('sync') or {}).get('kind') == 'eve')}곳"),
+                ("📨 검토 대기", f"{pending_count}건"),
+                ("💾 저장소", "Supabase 실DB" if store_obj.mode == "supabase" else "로컬 JSON"),
             ]
         )
     )
@@ -693,27 +892,26 @@ with tab2:
     elif store_obj.mode == "local":
         st.info("지금은 임시 저장 상태입니다. 서버가 재시작되면 제보가 사라질 수 있습니다.")
 
-    st.markdown("#### 승인된 테마")
+    st.markdown("#### 🏠 매장 목록")
     st.dataframe(
         [
             {
-                "테마": t.get("name"),
-                "매장": t.get("store_name") or (stores_by_id.get(t.get("store_id")) or {}).get("name"),
-                "소요": f"{t.get('duration_min')}분",
-                "가격": price_text(t),
-                "예약 오픈": f"{(t.get('open_rule') or {}).get('days_before', 14)}일 전 {(t.get('open_rule') or {}).get('time', '00:00')}",
-                "타임표": ", ".join(t.get("time_slots") or []),
+                "지역": x.get("region"),
+                "매장": x.get("name"),
+                "시간표": "🔄 예약 페이지에서 자동" if (x.get("sync") or {}).get("kind") == "eve" else "✍️ 확인된 시간표",
+                "주소": x.get("address"),
             }
-            for t in official
+            for x in sorted(all_stores, key=lambda x: (str(x.get("region")), str(x.get("name"))))
         ],
         hide_index=True,
         width="stretch",
     )
+    st.caption(f"가격까지 확인된 테마는 {len(official)}개입니다. 나머지 테마는 매장 예약 페이지에서 그때그때 불러옵니다.")
 
-    st.markdown("#### 제보 내역")
+    st.markdown("#### 📨 제보 내역")
     if not submissions_all:
-        st.caption("아직 제보가 없습니다. 일정 짜기 화면에서 테마를 직접 등록할 수 있습니다.")
-    status_label = {"pending": "검토 대기", "approved": "승인", "rejected": "반려"}
+        st.caption("아직 제보가 없습니다. 일정 짜기 화면에서 매장을 등록할 수 있습니다.")
+    status_label = {"pending": "⏳ 검토 대기", "approved": "✅ 승인", "rejected": "❌ 반려"}
     rows = []
     for sub in submissions_all[:50]:
         payload = sub.get("payload") or {}
@@ -729,7 +927,7 @@ with tab2:
 # TAB 3 · 운영진 승인
 # ===========================================================================
 with tab3:
-    st.subheader("운영진 승인")
+    st.subheader("🔐 운영진 승인")
     admin_pw = str(secrets.get("ADMIN_PASSWORD") or "").strip()
     if not admin_pw or admin_pw == "change-me":
         st.warning(
@@ -765,15 +963,12 @@ with tab3:
             payload = sub.get("payload") or {}
             sub_id = sub.get("id")
             with st.container(border=True):
-                st.markdown(f"**{payload.get('name') or '(제목 미입력)'}** · {payload.get('store_name') or payload.get('store_id') or '-'}")
-                st.caption(
-                    f"접수 {sub.get('created_at', '-')} · ID `{sub_id}` · "
-                    f"소요 {payload.get('duration_min', '-')}분 · {payload.get('min_players', '?')}~{payload.get('max_players', '?')}인 · "
-                    f"1인 {payload.get('price_per_person', '-')}원 · 오픈 D-{(payload.get('open_rule') or {}).get('days_before', '-')} {(payload.get('open_rule') or {}).get('time', '-')}"
-                )
-                st.markdown(
-                    f"타임표: `{', '.join(payload.get('time_slots') or []) or '-'}` · 빡센 테마: {'예' if payload.get('tight') else '아니오'}"
-                )
+                items = storage_mod.submission_themes(sub)
+                kind = "🏠 매장" if payload.get("type") == "store" else "🎫 테마"
+                st.markdown(f"**{payload.get('name') or '(제목 미입력)'}** · {kind} · 테마 {len(items)}개")
+                st.caption(f"접수 {str(sub.get('created_at') or '-')[:16]} · 지역 {payload.get('region') or '-'}")
+                for t in items[:30]:
+                    st.markdown(f"- {t.get('name')} · {t.get('duration_min', '-')}분 · `{', '.join(t.get('time_slots') or []) or '시간표 없음'}`")
                 if sub.get("source_url"):
                     st.caption(f"{sub['source_url']}")
                 if sub.get("submitter_note"):
@@ -782,10 +977,10 @@ with tab3:
                     st.json(payload)
                 rv_note = st.text_input("검토 메모(선택)", key=f"rev_note_{sub_id}", placeholder="예: 공식 페이지 확인 완료")
                 b1, b2 = st.columns(2)
-                incomplete = payload.get("name") in (None, "", "(제목 미입력)") or not payload.get("time_slots")
+                incomplete = not items or any(not t.get("name") or t.get("name") == "(제목 미입력)" or not t.get("duration_min") or not (t.get("time_slots") or t.get("time_slots_by_date")) for t in items)
                 if incomplete:
-                    st.caption("테마명 또는 타임표가 없어 승인할 수 없습니다. 정보를 채워 다시 등록한 뒤 이 건은 반려해 주세요.")
-                if b1.button("승인", key=f"approve_{sub_id}", type="primary", disabled=incomplete):
+                    st.caption("읽어 온 테마나 시간표가 없어 승인할 수 없습니다. 매장을 직접 확인한 뒤 반려해 주세요.")
+                if b1.button("✅ 승인", key=f"approve_{sub_id}", type="primary", disabled=incomplete):
                     try:
                         store_obj.review_submission(sub_id, "approved", rv_note or None)
                         ss.result = None
@@ -793,7 +988,7 @@ with tab3:
                         st.rerun()
                     except Exception as exc:  # noqa: BLE001
                         st.error(f"승인 처리 오류: {exc}")
-                if b2.button("반려", key=f"reject_{sub_id}"):
+                if b2.button("❌ 반려", key=f"reject_{sub_id}"):
                     try:
                         store_obj.review_submission(sub_id, "rejected", rv_note or None)
                         st.rerun()
