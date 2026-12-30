@@ -319,3 +319,21 @@ def test_simple_reading_understands_dates():
     assert d["trip_dates"] == [D1, D2] and not d["questions"]
     d, _ = pr.parse_request("1월 21일은 오후 2시부터", ctx(), "")   # 여행 중 하루를 말한 것이지 날짜를 바꾼 것이 아니다
     assert d["trip_dates"] is None and d["days"] == {D1: {"earliest": 840}}
+
+
+# --------------------------------------------------------------------------- 중간에 비울 시간
+def test_busy_time_is_checked():
+    trip = [{"date": D1, "start": None, "end": None, "busy": [[720, 780]]}]
+    ask_ = lambda busy: pr.validate({"days": [{"date": D1, "busy": busy}]}, {**ctx(), "trip": trip})  # noqa: E731
+    d = ask_([{"start": "12:00", "end": "13:00"}, {"start": "17:00", "end": "18:00"}, {"start": "17:30", "end": "18:30"}])
+    assert d["days"][D1]["busy"] == [[720, 780], [1020, 1110]]                       # 겹치면 합친다
+    assert ask_([{"start": "12:00", "end": "13:00"}])["days"] == {}                   # 그대로면 바뀐 것이 없다
+    assert ask_([])["days"][D1]["busy"] == []                                         # 모두 없애기
+    for bad in ([{"start": "17:00", "end": None}], [{"start": "07:00", "end": "23:00"}], [{"start": "abc", "end": "13:00"}]):
+        assert ask_(bad)["days"] == {} and ask_(bad)["rejected"]
+
+
+@pytest.mark.parametrize("text, window", [("12시부터 1시까지 점심 먹을래", [720, 780]), ("오후 5시부터 6시 반까지 비워 줘", [1020, 1110])])
+def test_busy_time_without_ai(text, window):
+    d, _ = pr.parse_request(text, {**ctx(), "trip": [{"date": D1, "start": None, "end": None}]})
+    assert d["days"] == {D1: {"busy": [window]}} and pr.MEAL_NOTE not in d["unsupported"]

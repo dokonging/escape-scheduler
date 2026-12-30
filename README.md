@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-147%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-162%20passed-brightgreen)
 
 ---
 
@@ -72,6 +72,9 @@
 | --- | --- |
 | **다중 날짜** | 여행 날짜를 여러 개 추가/삭제. 1/21~22처럼 1박 2일 연방 가능 |
 | **날짜별 시작/종료 제한** | "몇 시 이후 시작(`earliest`)" / "몇 시 이전 종료(`latest`)". 종료는 **익일(자정 이후)** 허용 |
+| **중간에 비울 시간** | 날짜마다 식사·약속 시간을 최대 4개까지 비움. 엔진을 바꾸지 않고, 겹치는 시작 시각을 미리 빼서 넣음. 앞뒤로 이동할 시간이 모자라면 경고 (`pace.without_busy`) |
+| **테마 검색** | 매장·테마·동네·장르 이름으로 찾기. 아직 읽지 않은 매장은 이용자가 누를 때만 조회 |
+| **시간표 직접 입력** | 자동 조회가 안 되는 매장은 시간표를 적거나 예약 화면 캡처를 올려 채움. AI 가 읽은 값은 확인하고 저장해야 쓰임 (`ai/read_photo.py`) |
 | **테마별 패기** | 일찍 끝낼 자신이 있는 테마에만 0~20분을 고름. 엔진에는 그만큼 줄인 소요시간을 넣고, 화면에는 원래 종료 시각과 실제로 일찍 끝내야 하는 시간을 표시 (`pace.py`) |
 | **바쁜 / 여유로운 일정** | 바쁜 일정: 이동시간만 두고 이어서. 여유로운 일정: 같은 매장에서는 이어서 하고, 매장을 옮길 때만 이동시간 외에 30분 이상 더 두며 날짜별로 고르게 나눔(안 되면 단계별로 낮추고 알림) |
 | **같은 매장 연방 우선** | 같은 매장에서 다음 타임을 바로 이어 하는 일정에 높은 점수 |
@@ -89,7 +92,7 @@ escape-scheduler/
 ├── engine.py                     # ★ 핵심 스케줄링 엔진 (UI 코드 0줄, 순수 Python)
 ├── pace.py                       # 일정 스타일 기준 · 테마별 패기
 ├── travel.py                     # 이동수단 추천 · 매장을 옮길 때의 여유
-├── ai/                           # 말로 짜는 AI 비서: client.py(Gemini 호출) · parse_request.py(조건 변환·검사) · agent.py(대화로 수정)
+├── ai/                           # 말로 짜는 AI 비서: client.py(Gemini 호출) · parse_request.py(조건 변환·검사) · agent.py(대화로 수정) · read_photo.py(캡처 사진 읽기)
 ├── storage.py                    # 데이터 계층: Supabase 실DB ↔ 로컬 JSON 자동 전환
 ├── api_clients.py                # 카카오 로컬/모빌리티 API + 하버사인 추정 + 캐시/폴백
 ├── schema.sql                    # Supabase(PostgreSQL) 테이블 3개 + RLS 정책
@@ -134,7 +137,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 147개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 162개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -201,7 +204,9 @@ KAKAO_MOBILITY_REST_API_KEY = "...."
 
 - **카카오 로컬 API** (`dapi.kakao.com/v2/local/search/address.json`, `keyword.json`): 좌표가 없는 매장(플러스이스케이프)을 주소→좌표로 조회
 - 좌표가 모두 있으면 **하버사인 거리 × 1.25 배율**로 도보/대중교통/택시 시간 추정, 택시는 키가 있으면 **카카오모빌리티 길찾기** 시도
-- 결과는 `travel_cache` 테이블에 30일 캐싱 → 무료 할당량 방어
+- 도보·대중교통은 **카카오맵 경로 조회 API**(2026-07-21 공개, 각각 하루 1,000건 무료), 택시·자차는 카카오모빌리티 길찾기를 씁니다. 키가 없거나 한도를 넘으면 추정값으로 바뀝니다
+- 카카오가 준 소요시간은 **DB에 저장하지 않습니다**(카카오 데브톡 운영진 답변에 따름). 한 번 계산하는 동안만 기억합니다
+- 대중교통을 골라도 걸어서 10분 이내이거나 걷는 편이 빠르면 도보로 표시합니다(`travel.py`)
 - **키가 없거나 실패하면** 내장 테이블로 자동 폴백: 서울이스케이프룸↔지구별 **도보 6분(0.4km)**, 플러스이스케이프↔동성로 **대중교통 29분 / 택시 12분**
 
 ### 5-3. 운영진 승인 비밀번호
@@ -314,7 +319,7 @@ engine.validate_plan(res["plans"][0], dataset)   # [] → 하드 제약 위반 0
 | --- | --- | --- |
 | `themes` | 승인된 정식 테마 DB | `id`, `store_id`, `name`, `duration_min`, `time_slots text[]`, `open_days_before`, `open_time`, `price_per_person`, `prepay_price_per_person`, `price_table jsonb`, `tight`, `difficulty`, `fear_level`, `booking_url`, `status`, `extra jsonb` |
 | `submissions` | 제보 큐 | `id uuid`, `status` (`pending`/`approved`/`rejected`), `payload jsonb`, `source_url`, `submitter_note`, `reviewed_at`, `review_note` |
-| `travel_cache` | 이동시간 API 캐시 | `(origin_key, dest_key, mode)` PK, `duration_min`, `distance_km`, `source`, `expires_at` |
+| `travel_cache` | 이동시간 값(예전 버전이 쓰던 표. 지금은 새로 저장하지 않음) | `(origin_key, dest_key, mode)` PK, `duration_min`, `distance_km`, `source`, `expires_at` |
 
 RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 · `travel_cache` 읽기/쓰기만 가능,
 **쓰기(승인 반영)는 service_role 키로만** 가능합니다.
@@ -335,7 +340,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-147 passed
+162 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -356,12 +361,12 @@ $ python tests/test_engine.py
 | `test_infeasible_returns_diagnostics` | 불가능 시 이유·개선 제안 반환 |
 | `test_validator_detects_violation` | 검증기가 잘못된 타임표를 잡아냄 |
 | `test_storage.py` (14) | 제보 pending → 승인 → 정식 DB(+새 매장) · 반려 · 오류 · Supabase 장애 시 시드 표시·복구 · 시드/DB 병합 · GRANT 확인 · row 왕복 변환 |
-| `test_api_clients.py` (13) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
-| `test_timetable_llm.py` (23) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
-| `test_pace.py` (9) | 고른 테마에만 패기 적용, 원래 종료 시각 표시, 매장을 옮길 때만 여유 적용, 날짜별 고른 분배, 이동수단 추천 |
+| `test_api_clients.py` (15) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
+| `test_timetable_llm.py` (24) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
+| `test_pace.py` (11) | 고른 테마에만 패기 적용, 원래 종료 시각 표시, 매장을 옮길 때만 여유 적용, 날짜별 고른 분배, 이동수단 추천 |
 | `test_ai_agent.py` (24) | 도구 4개 제한, 확인 전 계산 차단, 호출 상한, 근거 없는 숫자 차단, 대화로 수정, 불가능할 때 대안 |
-| `test_ai_assistant.py` (34) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
-| `test_app_smoke.py` (18) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_ai_assistant.py` (37) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
+| `test_app_smoke.py` (22) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.

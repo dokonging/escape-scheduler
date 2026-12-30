@@ -17,12 +17,13 @@ from typing import Any, Callable, Iterator
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 TIMEOUT_S = 15
 MAX_OUTPUT_TOKENS = 2048
+PHOTO_TIMEOUT_S, PHOTO_TOKENS = 40, 6000   # 사진은 읽는 데 오래 걸리고 답도 길다
 MAX_STEPS = 4        # 메시지 하나에 AI 를 부르는 최대 횟수
 MAX_TOOL_CALLS = 6   # 메시지 하나에 도구를 쓰는 최대 횟수
 
 
 class AIError(RuntimeError):
-    """화면에 그대로 보여 줄 수 있는 실패 사유. ``kind``: no_key / quota / auth / timeout / server / bad_response / limit"""
+    """화면에 그대로 보여 줄 수 있는 실패 사유. ``kind``: no_key / quota / auth / timeout / server / bad_response / limit / bad_input"""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -30,7 +31,7 @@ class AIError(RuntimeError):
 
 
 @contextmanager
-def _session(key: str) -> Iterator[Any]:
+def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
     """Gemini 연결을 열고, 안에서 난 오류를 이유가 담긴 AIError 로 바꾼다."""
     if not key:
         raise AIError("no_key", "AI 키가 설정되지 않았습니다.")
@@ -42,7 +43,7 @@ def _session(key: str) -> Iterator[Any]:
         raise AIError("server", "AI 라이브러리를 불러오지 못했습니다.") from exc
     try:
         # with 로 닫지 않으면 요청마다 연결이 남는다
-        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000)) as client:
+        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout_s * 1000)) as client:
             yield client
     except AIError:
         raise
@@ -60,19 +61,19 @@ def _session(key: str) -> Iterator[Any]:
         raise AIError("server", "AI 서버에 연결하지 못했습니다.") from None
 
 
-def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None) -> dict[str, Any]:
-    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다."""
-    with _session(key) as client:
+def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None) -> dict[str, Any]:
+    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진."""
+    with _session(key, PHOTO_TIMEOUT_S if image else TIMEOUT_S) as client:
         from google.genai import types
 
         text = client.models.generate_content(
             model=model or DEFAULT_MODEL,
-            contents=prompt,
+            contents=[types.Part.from_bytes(data=image, mime_type="image/jpeg"), prompt] if image else prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system,
                 response_mime_type="application/json",
                 response_json_schema=schema,
-                max_output_tokens=MAX_OUTPUT_TOKENS,
+                max_output_tokens=PHOTO_TOKENS if image else MAX_OUTPUT_TOKENS,
             ),
         ).text
     try:

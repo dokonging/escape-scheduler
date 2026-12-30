@@ -25,10 +25,12 @@ MAX_INPUT = 500
 MAX_DAYS = 7          # 화면에서 고를 수 있는 최대 일정(6박 7일)과 같다
 MAX_AHEAD_DAYS = 365
 DAY_START, NIGHT_END = 6 * 60, 30 * 60   # 06:00 ~ 다음 날 06:00
-MEAL_NOTE = "식사와 카페 시간은 따로 비우지 않습니다. 방탈출을 몇 시부터 몇 시 사이에 할지 알려 주시면 그 시간 안에서만 잡습니다."
+MAX_BUSY = 4          # 하루에 비워 둘 수 있는 시간의 수
+MEAL_NOTE = "식사나 다른 일정으로 비울 시간은 '12시부터 1시까지 비워 줘'처럼 시각을 함께 적어 주세요."
 
 _CLOCK = {"type": ["string", "null"], "description": "HH:MM. 자정을 넘긴 시각은 25:00 처럼 24를 더해 쓴다"}
 _WINDOW = {"earliest": _CLOCK, "latest": _CLOCK}
+_BUSY = {"type": "array", "items": {"type": "object", "properties": {"start": _CLOCK, "end": _CLOCK}, "required": ["start", "end"]}, "description": "그날 식사나 다른 일정으로 비워 둘 시간 전체. 바꾸지 않으면 넣지 않고, 모두 없애면 빈 배열"}
 _STRINGS = {"type": "array", "items": {"type": "string"}}
 
 
@@ -39,8 +41,8 @@ def _object(props: dict[str, Any]) -> dict[str, Any]:
 SCHEMA = _object(
     {
         "trip_dates": {"type": "array", "items": {"type": "string"}, "description": "여행 날짜를 새로 정했을 때만 전체 날짜 YYYY-MM-DD"},
-        "every_day": _object(_WINDOW),
-        "days": {"type": "array", "items": _object({"date": {"type": "string"}, **_WINDOW})},
+        "every_day": {**_object(_WINDOW), "properties": {**_WINDOW, "busy": _BUSY}},
+        "days": {"type": "array", "items": {**_object({"date": {"type": "string"}, **_WINDOW}), "properties": {"date": {"type": "string"}, **_WINDOW, "busy": _BUSY}}},
         "mode": {"type": ["string", "null"], "enum": ["auto", "walk", "transit", "taxi", None], "description": "auto 는 앱이 매장마다 추천, taxi 는 택시 또는 자차"},
         "players": {"type": ["integer", "null"]},
         "prefer_same_store": {"type": ["boolean", "null"]},
@@ -65,7 +67,7 @@ SYSTEM = """너는 방탈출 일정 앱의 입력 도우미다. 사용자의 글
 - 날짜는 달력을 보고 YYYY-MM-DD 로 적는다. "21일"처럼 달이 없으면 여행 날짜에 있는 21일, 없으면 앞으로 가장 가까운 21일이다. "다음 주"는 달력의 다음 주다.
 - 여행 날짜를 새로 정하거나 바꿀 때만 trip_dates 를 채운다. "1박 2일"이면 두 날짜를 모두 적는다.
 - 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 것은 days 에 적는다.
-- 식사, 카페, 휴식 시간은 이 앱이 받지 않는다. 그런 말은 unsupported_requests 에 적고, 그 말에서 방탈출 가능 시간을 짐작해 채우지 않는다.
+- 식사, 카페, 다른 약속처럼 중간에 비울 시간은 busy 에 시작과 끝을 적는다. 이미 비워 둔 시간이 현재 설정에 있으면 남길 것까지 함께 적는다. 시작이나 끝을 말하지 않았으면 짐작하지 말고 missing_info 에서 묻는다. earliest, latest 는 하루의 처음과 끝일 때만 쓴다.
 - "패기"는 그 테마를 일찍 끝낼 수 있다는 뜻이며 early_finish 에 테마마다 적는다. 어느 테마인지, 몇 분인지 말하지 않았으면 묻는다. 패기를 없애면 0 이다.
 - 일정 스타일(style)은 바쁜 일정(tight)과 여유로운 일정(relaxed) 두 가지다. 기준은 스타일 기준에 적혀 있다.
 - "같은 매장끼리"는 prefer_same_store, "플랜 N개"는 max_plans 이다.
@@ -206,6 +208,8 @@ def preview(ctx: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
             if name in draft["days"].get(day["date"], {}):
                 value = draft["days"][day["date"]][name]
                 day[field] = engine.format_clock(value) if value is not None else None
+        if "busy" in draft["days"].get(day["date"], {}):
+            day["busy"] = [list(b) for b in draft["days"][day["date"]]["busy"]]
     cart = {k: v for k, v in {**ctx["cart"], **{t: names.get(t, "") for t in draft["add"]}}.items() if k not in draft["remove"]}
     return {**ctx, "trip": trip or None, "options": {**ctx["options"], **draft["options"]}, "style": draft["style"] or ctx["style"], "cart": cart, "paces": {**(ctx.get("paces") or {}), **draft["paces"]}}
 
@@ -236,6 +240,33 @@ def current_window(day: dict[str, Any] | None) -> tuple[int | None, int | None]:
     return start, end
 
 
+def check_busy(items: Any) -> tuple[list[list[int]], str | None]:
+    """비울 시간 목록 → ([[시작 분, 끝 분], ...], 받아들이지 않은 이유). 겹치거나 맞닿으면 합친다."""
+    blocks: list[list[int]] = []
+    for item in _list(items):
+        start, end = (_minutes(item.get("start")), _minutes(item.get("end"))) if isinstance(item, dict) else (None, None)
+        if start is None or end is None:
+            return [], "비울 시간은 시작과 끝을 모두 알려 주세요."
+        if start < DAY_START:   # 새벽은 전날 밤에 이어지는 시간이다
+            start, end = start + 1440, end + 1440
+        if end <= start:
+            end += 1440
+        if end > NIGHT_END or end - start > 12 * 60:
+            return [], "비울 시간은 06:00부터 다음 날 06:00 사이에서 12시간까지만 받습니다."
+        blocks.append([start, end])
+    out: list[list[int]] = []
+    for start, end in sorted(blocks):
+        if out and start <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
+    return (out, None) if len(out) <= MAX_BUSY else ([], f"비울 시간은 하루에 {MAX_BUSY}개까지만 받습니다.")
+
+
+def busy_text(blocks: list[list[int]]) -> str:
+    return ", ".join(f"{engine.format_clock(a)}~{engine.format_clock(b)}" for a, b in blocks)
+
+
 def _check_day(label: str, raw: dict[str, Any], current: dict[str, Any] | None, draft: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     start, end = _minutes(raw.get("earliest")), _minutes(raw.get("latest"))
@@ -257,6 +288,12 @@ def _check_day(label: str, raw: dict[str, Any], current: dict[str, Any] | None, 
             draft["rejected"].append(f"{label}: 시작({clock_text(open_from)})과 끝({clock_text(to_min)}) 사이가 1시간보다 짧습니다.")
         else:
             out.update({k: v for k, v in (("earliest", start), ("latest", end)) if v is not None})
+    if isinstance(raw.get("busy"), list):
+        blocks, problem = check_busy(raw["busy"])
+        if problem:
+            draft["rejected"].append(f"{label}: {problem}")
+        elif blocks != ((current or {}).get("busy") or []):
+            out["busy"] = blocks
     return out
 
 
@@ -270,7 +307,7 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
     # 날짜별 시간: 모든 날 공통 → 특정 날짜 순서로 덮어쓴다
     every = raw.get("every_day") if isinstance(raw.get("every_day"), dict) else {}
-    merged: dict[str, dict[str, Any]] = {d: {k: every.get(k) for k in _WINDOW} for d in trip}
+    merged: dict[str, dict[str, Any]] = {d: {k: every.get(k) for k in (*_WINDOW, "busy")} for d in trip}
     for item in _list(raw.get("days")):
         if not isinstance(item, dict):
             continue
@@ -278,7 +315,7 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         if d is None:
             draft["rejected"].append("날짜를 정확히 읽지 못했습니다.")
         elif d.isoformat() in merged:
-            merged[d.isoformat()].update({k: item[k] for k in _WINDOW if item.get(k) is not None})
+            merged[d.isoformat()].update({k: item[k] for k in (*_WINDOW, "busy") if item.get(k) is not None})
         elif trip:
             draft["questions"].append(f"{engine.date_label_ko(d.isoformat())}은 여행 날짜에 없습니다. 여행 날짜를 바꿀까요?")
     for d, window in merged.items():
@@ -379,9 +416,15 @@ def _rules_raw(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
         trip_dates = []
     dates = trip_dates or current
     r = llm.parse_rules(text, ctx["catalog"], dates)
+
+    def saved_busy(day: str) -> list[dict[str, str]]:
+        old = next((d.get("busy") or [] for d in ctx["trip"] or [] if d["date"] == day), [])
+        return [{"start": engine.format_clock(a), "end": engine.format_clock(b)} for a, b in old]
+
     return {
         "trip_dates": trip_dates,
-        "days": [{"date": dates[i - 1], "earliest": w["start"], "latest": w["end"]} for i, w in r["windows"].items()],
+        "days": [{"date": dates[i - 1], "earliest": w["start"], "latest": w["end"]} for i, w in r["windows"].items()]
+        + [{"date": dates[i - 1], "busy": saved_busy(dates[i - 1]) + blocks} for i, blocks in r["busy"].items()],
         "mode": r["mode"],
         "players": r["players"],
         "style": r["style"],
@@ -390,7 +433,7 @@ def _rules_raw(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
         "pinned_dates": [{"theme_id": t, "date": dates[day - 1]} for t, day in r["pins"].items()],
         "early_finish": [{"theme_id": t, "minutes": m} for t, m in r["paces"].items()],
         "unknown_themes": r["unknown"],
-        "unsupported_requests": [MEAL_NOTE] if r["meal"] else [],
+        "unsupported_requests": [MEAL_NOTE] if r["meal"] and not r["busy"] else [],
     }
 
 

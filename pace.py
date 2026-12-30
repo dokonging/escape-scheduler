@@ -41,6 +41,14 @@ def style_steps(style: str, n_themes: int, n_days: int) -> list[tuple[int, int, 
     ]
 
 
+def relabel(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """고르고 남은 플랜에 A, B, C 를 다시 붙인다."""
+    for i, plan in enumerate(plans):
+        plan["plan_id"] = "ABCDEFGHIJ"[i]
+        plan["label"] = f"플랜 {plan['plan_id']}"
+    return plans
+
+
 def balanced_first(plans: list[dict[str, Any]], keep: int) -> tuple[list[dict[str, Any]], bool]:
     """날짜별 테마 수 차이가 1개 이하인 플랜이 있으면 그것만 남기고 이름을 다시 붙인다. (플랜, 고르게 나눴는지)"""
     def spread(plan: Mapping[str, Any]) -> int:
@@ -48,11 +56,16 @@ def balanced_first(plans: list[dict[str, Any]], keep: int) -> tuple[list[dict[st
         return max(counts) - min(counts)
 
     even = [p for p in plans if spread(p) <= 1]
-    out = (even or plans)[:keep]
-    for i, plan in enumerate(out):
-        plan["plan_id"] = "ABCDEFGHIJ"[i]
-        plan["label"] = f"플랜 {plan['plan_id']}"
-    return out, bool(even)
+    return relabel((even or plans)[:keep]), bool(even)
+
+
+def without_busy(theme: Mapping[str, Any], busy: Mapping[str, list[list[int]]]) -> dict[str, Any]:
+    """비워 둘 시간(날짜 → [[시작 분, 끝 분], ...])과 겹치는 시작 시각을 뺀 테마. 패기를 쓰지 않은 원래 소요시간으로 본다."""
+    by_date = dict(theme.get("time_slots_by_date") or {})
+    for d, blocks in busy.items():
+        slots = by_date.get(d, theme.get("time_slots") or [])
+        by_date[d] = [s for s in slots if all(engine.parse_clock(s) + int(theme["duration_min"]) <= a or engine.parse_clock(s) >= b for a, b in blocks)]
+    return {**theme, "time_slots_by_date": by_date}
 
 
 def shorten(theme: Mapping[str, Any], minutes: int) -> dict[str, Any]:
@@ -63,15 +76,18 @@ def shorten(theme: Mapping[str, Any], minutes: int) -> dict[str, Any]:
     return out
 
 
-def restore(plan: dict[str, Any], paces: Mapping[str, int], buffer: int = 0, chosen: Mapping[frozenset, tuple[str, float]] | None = None) -> None:
+def restore(plan: dict[str, Any], paces: Mapping[str, int], buffer: int = 0, chosen: Mapping[frozenset, tuple[str, float]] | None = None, busy: Mapping[str, list[list[int]]] | None = None) -> None:
     """엔진에 맞춰 넣었던 값을 원래대로 돌린다. 플랜을 그 자리에서 고친다.
 
     - 패기로 줄인 소요시간 → 원래 끝나는 시각과 need_early
     - 옮길 때 더한 여유(buffer) → 실제 이동시간과 이동수단
+    - 비워 둔 시간(busy)은 대기로 세지 않는다. 그 앞뒤로 이동할 시간이 모자라면 busy_conflicts 에 적는다
     """
     total_wait, total_need, rests, move_rests, moves = 0.0, 0.0, [], [], []
+    conflicts = []
     for day in plan["days"]:
         prev, travel = None, None
+        day["busy"] = sorted((busy or {}).get(day["date"], []))
         for b in day["blocks"]:
             if b["kind"] == "travel":
                 travel = b
@@ -85,7 +101,10 @@ def restore(plan: dict[str, Any], paces: Mapping[str, int], buffer: int = 0, cho
                 b["travel_before_min"] = move
                 spare = b["start_min"] - prev["end_min"] - move           # 원래 시각에 끝났을 때 남는 시간
                 prev["need_early"] = max(0, round((buffer if moved else 0) - spare))
-                rest = max(0.0, spare + prev["need_early"])
+                away = sum(e - a for a, e in day["busy"] if prev["end_min"] <= a and e <= b["start_min"])
+                if away and spare < away:
+                    conflicts.append(f"{engine.date_label_ko(day['date'])} 비워 둔 시간 앞뒤로 이동 {move:.0f}분이 {away - spare:.0f}분 모자랍니다. 그 시간 안에 이동해야 합니다.")
+                rest = max(0.0, spare + prev["need_early"] - away)
                 b["wait_before_min"], b["rest_before_min"], b["overlap_before_min"] = rest, rest, 0.0
                 total_wait += rest
                 rests.append(rest)
@@ -109,6 +128,7 @@ def restore(plan: dict[str, Any], paces: Mapping[str, int], buffer: int = 0, cho
     plan["min_rest_min"] = min(rests) if rests else None
     plan["min_move_rest_min"] = min(move_rests) if move_rests else None
     plan["moves"] = moves
+    plan["busy_conflicts"] = conflicts
     plan["max_per_day"] = max((len(d["themes"]) for d in plan["days"]), default=0)
 
 

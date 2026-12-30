@@ -111,3 +111,26 @@ def test_travel_mode_is_recommended_per_pair():
     near = {"region": "대구", "area": "동성로"}
     assert travel.Planner(Table(), "auto").pick({"id": "a", **near}, {"id": "b", **near})[0] == "walk"
     assert travel.Planner(Table(walk=6, taxi=5), "taxi").pick({"id": "a"}, {"id": "b"})[:2] == ("taxi", 5)   # 직접 고르면 그대로
+
+
+def test_transit_becomes_walk_when_too_close_to_ride():
+    pick = lambda **m: travel.Planner(Table(**m), "transit").pick({"id": "a"}, {"id": "b"})[:2]  # noqa: E731
+    assert pick(walk=8, transit=5) == ("walk", 8)        # 10분 안이면 타지 않고 걷는다
+    assert pick(walk=14, transit=16) == ("walk", 14)     # 걷는 편이 빠르다
+    assert pick(walk=25, transit=12) == ("transit", 12)
+    assert pick(transit=29) == ("transit", 29)
+
+
+def test_busy_time_is_kept_free():
+    a, b = _theme("A", "s1", ["10:00"]), _theme("B", "s2", ["11:50", "12:30", "13:00"])
+    busy = {DAY: [[12 * 60, 13 * 60]]}
+    assert pace.without_busy(b, busy)["time_slots_by_date"][DAY] == ["13:00"]
+    planner = travel.Planner(engine.make_default_travel_time_fn({}), "walk")
+    themes = [pace.without_busy(t, busy) for t in (a, b)]
+    ds = {"stores": [{"id": "s1", "name": "s1"}, {"id": "s2", "name": "s2"}], "themes": themes}
+    plan = engine.schedule(themes, [{"date": DAY, "earliest": "09:00", "latest": "23:00"}], ds, engine.ScheduleOptions(max_plans=1), planner)["plans"][0]
+    assert engine.validate_plan(plan, ds, planner) == []
+    pace.restore(plan, {}, 0, planner.chosen, busy)
+    assert plan["total_wait_min"] == 40 and plan["busy_conflicts"] == []   # 11:00~13:00 가운데 60분은 비운 시간, 20분은 이동
+    pace.restore(plan, {}, 0, {frozenset(("s1", "s2")): ("walk", 70.0)}, busy)
+    assert "10분 모자랍니다" in plan["busy_conflicts"][0]

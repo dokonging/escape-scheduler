@@ -200,13 +200,8 @@ def test_resolver_matrix_wins_and_coords_are_used_as_fallback(tmp_path: Path):
     v2, meta2 = resolver.lookup(stores["plus_escape"], stores["seoul_escape_daegu"], "walk")
     assert mint_ok(v2) and meta2["source"] == "haversine_estimate" and meta2["estimated"] is True
     assert fake_local.calls >= 1
-    # 3) travel_cache 에 저장 → 다른 resolver(좌표 없음)도 캐시로 응답
-    plus_key = stores["plus_escape"]["address"]
-    seoul_key = stores["seoul_escape_daegu"]["address"]
-    assert st.get_travel_cache(plus_key, seoul_key, "walk") is not None
-    resolver2 = api_clients.KakaoTravelResolver(ds, storage=st)  # local_client 없음
-    v3, meta3 = resolver2.lookup(stores["plus_escape"], stores["seoul_escape_daegu"], "walk")
-    assert v3 == v2 and meta3.get("cached") is True
+    # 3) 카카오에서 얻은 값은 저장하지 않는다
+    assert st.get_travel_cache(stores["plus_escape"]["address"], stores["seoul_escape_daegu"]["address"], "walk") is None
 
 
 def mint_ok(v: float) -> bool:
@@ -259,3 +254,42 @@ def test_build_travel_time_fn_without_kakao_key_and_status():
     assert with_key.local_client is not None and with_key.directions_client is not None
     assert api_clients.api_status({})["kakao_local"] is False
     assert api_clients.api_status({"KAKAO_REST_API_KEY": "k"})["kakao_local"] is True
+
+
+# ---------------------------------------------------------------- 카카오맵 경로(도보·대중교통)
+class RouteSession:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append((url.rsplit("/", 1)[1], params))
+        status, body = self.answers[url.rsplit("/", 1)[1]]
+        return type("Res", (), {"status_code": status, "json": lambda _s: body})()
+
+
+A, B = {"id": "a", "address": "가", "lat": 35.86, "lng": 128.59}, {"id": "b", "address": "나", "lat": 35.90, "lng": 128.62}
+
+
+def test_kakao_route_is_used_and_not_stored(tmp_path):
+    session = RouteSession({
+        "walk": (200, {"status": "OK", "route": {"properties": {"totalDistance": 5200, "totalTime": 4700}}}),
+        "publictraffic": (200, {"status": "OK", "routes": [{"totalTime": 1900, "totalDistance": 6000}, {"totalTime": 1501, "totalDistance": 7000}]}),
+    })
+    shutil.copytree(Path(__file__).resolve().parents[1] / "data", tmp_path / "d")
+    st = storage.LocalStorage(tmp_path / "d")
+    resolver = api_clients.KakaoTravelResolver({}, storage=st, route_client=api_clients.KakaoRouteClient("k", session=session))
+    minutes, meta = resolver.lookup(A, B, "transit")
+    assert minutes == 26 and meta["source"] == "kakao_map_route" and meta["estimated"] is False   # 가장 빠른 경로를 분으로 올림
+    assert resolver.lookup(A, B, "walk")[0] == 79 and resolver.lookup(B, A, "walk")[0] == 79
+    assert [c[0] for c in session.calls] == ["publictraffic", "walk"]                              # 한 번 계산하는 동안은 다시 묻지 않는다
+    assert session.calls[0][1] == {"start_x": 128.59, "start_y": 35.86, "end_x": 128.62, "end_y": 35.90}
+    assert st.get_travel_cache("가", "나", "transit") is None
+
+
+def test_kakao_route_failure_falls_back_and_stops():
+    session = RouteSession({"walk": (400, {"code": -10}), "publictraffic": (200, {"status": "NO_RESULTS"})})
+    client = api_clients.KakaoRouteClient("k", session=session)
+    resolver = api_clients.KakaoTravelResolver({}, route_client=client)
+    assert resolver.lookup(A, B, "transit")[1]["source"] == "haversine_estimate" and not client.stopped   # 경로가 없으면 추정
+    assert resolver.lookup(A, B, "walk")[1]["source"] == "haversine_estimate" and client.stopped           # 한도 초과면 더 부르지 않는다
+    assert resolver.lookup(A, {**B, "id": "c", "address": "다"}, "walk")[1]["estimated"] and len(session.calls) == 2

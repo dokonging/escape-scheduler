@@ -47,6 +47,11 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (d / "submissions.json").write_text("[]", encoding="utf-8")
     monkeypatch.setenv("ESCAPE_SCHEDULER_DATA_DIR", str(d))
     monkeypatch.setattr(timetable, "fetch_eve", fake_eve)
+
+    def offline(url):
+        raise timetable.TimetableError("테스트에서는 접속하지 않는다")
+
+    monkeypatch.setattr(timetable, "fetch_page", offline)
     timetable._cache.clear()
     streamlit.cache_resource.clear()
     yield d
@@ -419,3 +424,88 @@ def test_plan_opens_on_click_and_becomes_the_base():
     assert details() == 0
     ask(at, "만찬 빼 줘")   # 다시 계산하면 지난 결과의 단추는 사라진다
     assert sum("지난 결과" in html for _, html in bubbles(at)) == 1 and at.session_state["base_plan"] == 0
+
+
+# --------------------------------------------------------------------------- 검색, 비울 시간, 직접 입력
+def test_search_finds_themes_and_stores():
+    at = start("당일치기", view="pick")
+    at.text_input(key="pick_query").set_value("동성로 접견")
+    run(at)
+    at.button(key="find_add_seoul_gyeongyeon").click()
+    run(at)
+    assert list(at.session_state["cart"]) == ["seoul_gyeongyeon"]
+    at.text_input(key="pick_query").set_value("홍대")
+    run(at)
+    assert has_button(at, "store_seoul_escape_hongdae") and not has_button(at, "store_plus_escape")
+    at.text_input(key="pick_query").set_value("<b>없는곳")
+    run(at)
+    assert any("찾지 못했습니다" in i.value for i in at.info)
+    at.button(key="search_more").click()   # 누를 때만 나머지 매장을 읽는다
+    run(at)
+    assert at.session_state["known_themes"] and not has_button(at, "search_more")
+
+
+def test_busy_time_on_card_and_in_plan():
+    at = ask(run(AppTest.from_file(APP, default_timeout=60)), "1월 21일 대구 접견 만찬 잉카", confirm=False)
+    day = "2027-01-21"
+    at.time_input(key=f"busy_from_{day}").set_value(time(14, 0))
+    at.time_input(key=f"busy_to_{day}").set_value(time(15, 30))
+    at.button(key=f"busy_add_{day}").click()
+    run(at)
+    assert "⏰ 하루 종일 · 🚫 14:00~15:30 비움" in card(at)["changed"]
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["trip"]["days"][0]["busy"] == [[840, 930]] and at.session_state["result"]["ok"]
+    for plan in at.session_state["result"]["plans"]:
+        assert plan["_violations"] == [] and all(b["end_min"] <= 840 or b["start_min"] >= 930 for b in plan["days"][0]["themes"])
+    at.button(key="detail_0").click()
+    run(at)
+    assert any("비워 둔 시간" in m.value for m in at.markdown) and any("이동시간 출처" in c.value for c in at.caption) == bool(at.session_state["result"]["plans"][0]["moves"])
+    at.button(key=f"busy_del_{day}_0").click()
+    run(at)
+    assert card(at)["changed"] == ["⏰ 하루 종일"]
+
+
+def test_unreadable_store_takes_typed_timetable(data_dir: Path):
+    at = start("당일치기", view="pick", ADMIN_PASSWORD="testpw")
+    at.text_input(key="store_query").set_value("수기방탈출 대구점")
+    next(b for b in at.button if "찾아서 추가" in b.label).click()
+    run(at)
+    at.button(key="manual_store_add").click()
+    run(at)
+    sid = at.session_state["open_store"]
+    assert any("직접 입력" in b.label for b in at.button if b.key == f"store_{sid}") and any("실시간 시간표를 읽어 올 수 없습니다" in i.value for i in at.info)
+    field = lambda kind, name: next(x for x in getattr(at, kind) if x.key.startswith(name))  # noqa: E731
+    save = lambda: (next(b for b in at.button if "시간표 저장" in b.label).click(), run(at))  # noqa: E731
+    field("text_input", "m_name_").set_value("유령의 집")
+    field("text_input", "m_times_").set_value("10:30, 오후 1시")
+    save()
+    assert any("몇 분짜리" in w.value for w in at.warning) and not at.session_state["manual"]
+    field("number_input", "m_min_").set_value(60)
+    field("checkbox", "manual_share_").check()
+    save()
+    tid = next(iter(at.session_state["manual"][sid]))
+    assert any("✍️ 직접 입력" in m.value and "10:30, 13:00" in m.value for m in at.markdown)
+    at.button(key=f"add_{tid}").click()
+    run(at)
+    at.button(key="pick_done").click()
+    run(at)
+    assert at.session_state["result"]["ok"] and at.session_state["result"]["plans"][0]["days"][0]["themes"][0]["start_label"] == "10:30"
+    subs = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))
+    sub = next(x for x in subs if x["payload"].get("themes"))
+    admin(at)
+    at.button(key=f"approve_{sub['id']}").click()
+    run(at)
+    saved = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))
+    assert any(t["id"] == tid and t["time_slots"] == ["10:30", "13:00"] for t in saved["themes"]) and any(x["id"] == sid for x in saved["stores"])
+
+
+def test_photo_rows_fill_the_form_for_review():
+    at = start("당일치기", view="pick")
+    at.session_state["manual_rows"] = {"plus_escape": [{"name": "루나빌리지", "duration_min": None, "genre": None, "times": ["11:00"], "closed": []}]}
+    at.session_state["region"], at.session_state["open_store"] = "대구", "plus_escape"
+    run(at)
+    assert next(x for x in at.text_input if x.key.startswith("m_times_")).value == "11:00" and not at.session_state["manual"]   # 저장 전에는 쓰지 않는다
+    next(b for b in at.button if "시간표 저장" in b.label).click()
+    run(at)
+    assert at.session_state["manual"]["plus_escape"]["luna_village"]["times"] == {"*": ["11:00"]}

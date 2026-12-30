@@ -111,6 +111,8 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
     clauses = [c for c in re.split(r"[.,!?\n]|(?:하고|이고|고)\s", text) if c.strip()]
     raw: dict[str, Any] = {"theme_ids": [], "exclude_ids": [], "pins": [], "paces": [], "windows": []}
 
+    busy: dict[int, list[dict[str, str]]] = {}
+
     def day_in(clause: str) -> int | None:
         if re.search(r"첫\s?날|첫째\s?날", clause):
             return 1
@@ -141,14 +143,23 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
         if early and not negative:
             raw["paces"] += [{"theme_id": t["id"], "minutes": int(early.group(1) or early.group(2))} for t in found]
         window: dict[str, Any] = {"start": None, "end": None}
-        for m in re.finditer(r"(오전|아침|오후|저녁|밤|새벽)?\s?(\d{1,2})(?::([0-5]\d)|시(?:\s?(반)|\s?([0-5]?\d)분)?)\s?(이후|부터|이전|전|까지)", clause):
-            half, hour, minute = m.group(1), int(m.group(2)), int(m.group(3) or (30 if m.group(4) else m.group(5) or 0))
+        previous = ""
+        for m in re.finditer(r"(오전|아침|오후|저녁|밤|새벽)?\s?(\d{1,2})(?::([0-5]\d)|시(?:\s?(반)|\s?([0-5]?\d)분)?)\s?(이후|부터|이전|전|까지|~|에서)", clause):
+            half, hour, minute = m.group(1) or (previous if m.group(6) == "까지" else "") or None, int(m.group(2)), int(m.group(3) or (30 if m.group(4) else m.group(5) or 0))
             if half == "새벽" and m.group(6) in ("이전", "전", "까지"):
                 hour += 24
             elif (half in ("오후", "저녁", "밤") or (half is None and hour < 9)) and hour < 12:
                 hour += 12
-            window["start" if m.group(6) in ("이후", "부터") else "end"] = f"{hour:02d}:{minute:02d}"
-        if window["start"] or window["end"]:
+            if m.group(6) == "까지" and window["start"] and not m.group(1) and hour < 12 and f"{hour:02d}:{minute:02d}" <= window["start"]:
+                hour += 12   # "1시부터 10시까지", "12시부터 1시까지"
+            previous = m.group(1) or ""
+            window["start" if m.group(6) in ("이후", "부터", "~", "에서") else "end"] = f"{hour:02d}:{minute:02d}"
+        # "12시부터 1시까지 점심", "5시부터 6시까지 비워 줘"는 방탈출 시간이 아니라 비울 시간이다
+        if re.search(r"비워|비우|점심|식사|밥|카페|커피|약속|다른\s?일정|저녁\s?(?:먹|식사|시간)", clause):
+            if window["start"] and window["end"]:
+                for d in [day] if day else range(1, n_days + 1):
+                    busy.setdefault(d, []).append(dict(window))
+        elif window["start"] or window["end"]:
             for d in [day] if day else range(1, n_days + 1):
                 raw["windows"].append({"day": d, **window})
 
@@ -158,7 +169,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
     raw["mode"] = "taxi" if re.search(r"택시|자차|자가용|운전|렌트", text) else "walk" if re.search(r"걸어|도보", text) else "transit" if re.search(r"대중교통|버스|지하철", text) else "auto" if re.search(r"(?:이동|교통)\s?(?:수단)?[은는을를]?\s?(?:알아서|추천)", text) else None
     raw["meal"] = bool(re.search(r"(?:점심|저녁)(?!\s?\d)|식사|밥|카페|커피", text))
     raw["style"] = "relaxed" if re.search(r"여유|느긋|천천", text) else "tight" if re.search(r"바쁘|바쁜|빡세|빡센|빡빡|촘촘|꽉", text) else None
-    return clean_intent(raw, {t["id"] for t in catalog}, n_days)
+    return {**clean_intent(raw, {t["id"] for t in catalog}, n_days), "busy": busy}
 
 
 # ---------------------------------------------------------------------------
