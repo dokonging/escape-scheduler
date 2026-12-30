@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -45,10 +46,10 @@ def _run(at: AppTest) -> AppTest:
 
 def test_app_loads_and_schedules_seven_themes(data_dir: Path):
     at = _run(AppTest.from_file(APP, default_timeout=60))
-    assert [t.label for t in at.tabs][:3] == ["🗓️ 연방 스케줄러", "📥 제보·데이터 현황", "🔐 운영진 승인"]
+    assert [t.label for t in at.tabs][:3] == ["일정 짜기", "제보·데이터 현황", "운영진"]
 
     # 예시 7테마 담기
-    example_btn = next(b for b in at.button if b.label.startswith("🎯"))
+    example_btn = at.button(key="fill_example")
     example_btn.click()
     _run(at)
     assert len([b for b in at.button if b.key and b.key.startswith("rm_")]) == 7
@@ -57,18 +58,20 @@ def test_app_loads_and_schedules_seven_themes(data_dir: Path):
     at.button(key="run_btn").click()
     _run(at)
     assert [e.value for e in at.error] == []
-    assert any(s.value == "🏆 추천 플랜 3개" for s in at.subheader)
-    assert len([s for s in at.success if "하드 제약 자동 검증 통과" in s.value]) == 3
-    costs = [m.value for m in at.metric if "총 예상 비용" in m.label]
-    assert costs and all(c == "462,000원" for c in costs[:3])
+    assert any(s.value == "추천 플랜 3개" for s in at.subheader)
+    assert len([m for m in at.markdown if "모두 지킨 일정입니다" in m.value]) == 3
+    assert len([m for m in at.markdown if "2인 비용</span><b>462,000원" in m.value]) == 3
     # 예약 오픈 타임라인 렌더링 확인
-    assert any("예약 오픈 타임라인" in m.value for m in at.markdown)
-    assert any("오픈**" in m.value and "루나빌리지" in m.value or "22:00 오픈" in m.value for m in at.markdown)
+    # 오픈일(1/7~8)이 아니라 방문일(1/21~22)이 표시되어야 한다
+    opens = [m.value for m in at.markdown if 'class="es-open"' in m.value and re.search(r"\d\d:\d\d 방문", m.value)]
+    assert len(opens) == 3 and all("1/21(목)" in v and "1/7(목) 14" not in v for v in opens)
+    assert any("예약 오픈 일정" in m.value for m in at.markdown)
+    assert any("es-open" in m.value and "루나빌리지" in m.value and "22:00" in m.value for m in at.markdown)
 
 
 def test_options_days_and_meals_then_rerun(data_dir: Path):
     at = _run(AppTest.from_file(APP, default_timeout=60))
-    next(b for b in at.button if b.label.startswith("🎯")).click()
+    at.button(key="fill_example").click()
     _run(at)
 
     at.checkbox(key="opt_meals").check()
@@ -91,7 +94,7 @@ def test_options_days_and_meals_then_rerun(data_dir: Path):
     _run(at)
     assert len([b for b in at.button if b.key and b.key.startswith("rm_")]) == 6
     pin = next(s for s in at.selectbox if s.key == "pin_luna_village")
-    assert "고정 안 함" in pin.options
+    assert "날짜 상관없음" in pin.options
     pin.select("2027-01-22")
     _run(at)
     at.button(key="run_btn").click()
@@ -156,3 +159,18 @@ def test_admin_korean_password_and_placeholder_lock(data_dir: Path):
     at.button(key="admin_login").click()
     _run(at)
     assert any("비밀번호가 맞지 않습니다" in e.value for e in at.error)
+
+
+def test_user_text_is_escaped_in_html(data_dir: Path):
+    at = _run(AppTest.from_file(APP, default_timeout=60))
+    fields = {t.label: t for t in at.text_input}
+    fields["매장명 *"].input("<img src=x onerror=alert(1)>")
+    fields["테마명 *"].input("<script>x</script>")
+    fields["타임표 * (쉼표로 구분)"].input("19:00")
+    next(b for b in at.button if b.label == "등록 / 제보하기").click()
+    _run(at)
+    at.button(key="run_btn").click()
+    _run(at)
+    rendered = [m.value for m in at.markdown if 'class="es"' in m.value]
+    assert any("&lt;script&gt;" in v for v in rendered)
+    assert not any("<script" in v or "<img" in v for v in rendered)

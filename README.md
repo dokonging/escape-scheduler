@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-44%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-45%20passed-brightgreen)
 
 ---
 
@@ -30,9 +30,11 @@
 
 | 탭 | 하는 일 |
 | --- | --- |
-| 🗓️ **연방 스케줄러** | 지역/매장/테마 **검색** → 테마 옆 **`＋ 담기`** → 연방 장바구니 · 다중 날짜 · 날짜별 시작/종료 시각 · 식사(점심/저녁) · 패기 슬라이더 · 같은 매장 우선 → **`🔎 최적 플랜 찾기`** → **플랜 A·B·C 탭 비교** + **⏰ 예약 오픈 타임라인** + 2인 예상 총액. 없는 테마는 **`➕ 찾는 테마가 없나요? 직접 등록 / URL 제보`** (1회성 임시 사용 + 운영진 검토 대기) |
-| 📥 **제보·데이터 현황** | 저장소 모드(로컬/Supabase), 승인된 정식 DB 목록, 내가 제보한 `pending` 현황, 카카오/Supabase 연결 상태 |
-| 🔐 **운영진 승인** | `ADMIN_PASSWORD` 인증 후 `pending` 제보를 **✅ 승인(→ 정식 DB 반영)** / **❌ 반려** 원클릭 처리 |
+| **일정 짜기** | 테마 고르기 → 날짜와 시간 → 조건 → **최적 플랜 찾기** → 플랜 A·B·C 타임라인, 예약 오픈 일정, 비용. 없는 테마는 **직접 등록하기** (지금 일정에 바로 사용 + 운영진 제보) |
+| **제보·데이터 현황** | 저장소 상태(로컬/Supabase), 승인된 테마, 제보 처리 상태 |
+| **운영진** | `ADMIN_PASSWORD` 인증 후 제보 승인(정식 DB 반영) / 반려 |
+
+휴대폰(375px)에서 가로 스크롤 없이 위에서 아래로 한 줄로 이어지도록 설계했습니다.
 
 ### 조건 옵션
 
@@ -100,7 +102,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 44개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 45개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -301,7 +303,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-44 passed
+45 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -323,7 +325,7 @@ $ python tests/test_engine.py
 | `test_validator_detects_violation` | 검증기가 잘못된 타임표를 잡아냄 |
 | `test_storage.py` (12) | 제보 pending → 승인 → 정식 DB(+새 매장) · 반려 · 오류 · Supabase 장애 시 시드 표시·복구 · 시드/DB 병합 · GRANT 확인 · row 왕복 변환 |
 | `test_api_clients.py` (13) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
-| `test_app_smoke.py` (4) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_app_smoke.py` (5) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.
@@ -355,7 +357,7 @@ $ python tests/test_engine.py
 
 ### 검증 · 품질 지표
 
-- `pytest` **44개 통과** — 하드 제약 위반 0건, 7테마×2일 2초 내 탐색, 오픈 타임라인 규칙 일치
+- `pytest` **45개 통과** — 하드 제약 위반 0건, 7테마×2일 2초 내 탐색, 오픈 타임라인 규칙 일치
 - 7테마 2일 탐색 후보 1,000+ 개 중 구조가 다른 상위 3개 선택
 - 모듈 분리: `engine.py`(순수 로직, UI 0줄) · `storage.py`(저장소 추상화) · `api_clients.py`(외부 API) · `app.py`(UI)
 - 외부 키 없이도 동작하는 **기본값 폴백** 설계(로컬 JSON · 내장 이동시간 테이블 · 하버사인 추정)
