@@ -1,7 +1,7 @@
 """app.py — 방탈출 연방 스케줄러 화면 (Streamlit).
 
 흐름: 1) 날짜·시간·스타일 → 2) 지역 → 매장 → 테마 (버튼 또는 자연어) → 3) 조건 → 플랜
-시간표는 timetable.py 가 매장 공식 예약 페이지에서 읽고, 자연어는 llm.py 가 해석하며, 일정 계산은 engine.py 가 한다.
+시간표는 timetable.py 가 매장 공식 예약 페이지에서 읽고, 말로 쓴 요청은 ai/ 가 조건으로 바꾸며, 일정 계산은 engine.py 가 한다.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ import engine
 import llm
 import storage as storage_mod
 import timetable
+from ai import client as ai_client
+from ai import parse_request as ai_request
 
 st.set_page_config(page_title="연방 스케줄러 · escape-scheduler", page_icon="🔐", layout="centered")
 
@@ -27,8 +29,12 @@ MODE_LABELS = {"transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "�
 STYLE_LABELS = {"tight": "🔥 빡센 일정이 좋아요", "relaxed": "🌿 여유로운 일정이 좋아요"}
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
-MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
-MEAL_CHOICES = [30, 45, 60, 90]
+MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 20, 300
+MEAL_CHOICES = [0, 30, 45, 60, 90]
+MEALS = {"lunch": "🍚 점심", "dinner": "🍽️ 저녁"}
+OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "transit", "opt_lunch": 0, "opt_dinner": 0, "opt_slack": 0, "opt_same_store": True, "opt_max_plans": 3}
+# AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
+OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "slack_min": "opt_slack", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans", "lunch_minutes": "opt_lunch", "dinner_minutes": "opt_dinner"}
 
 # 색은 .streamlit/config.toml 의 테마와 맞춘다. 사용자 입력은 반드시 esc() 를 거쳐 HTML 에 넣는다.
 CSS = """
@@ -62,6 +68,8 @@ CSS = """
 .es-tl > .t.move {font-weight: 400; font-size: .8125rem; color: #5B646C; padding-top: .35rem;}
 .es-slots {font-size: .875rem; margin-top: .15rem;}
 .es-slots b {font-weight: 600; margin-right: .35rem;}
+.es-list {margin: .3rem 0 .9rem;}
+.es-list > div {padding: .2rem 0;}
 .es-line {display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid #E6E8EB;}
 .es-line > :last-child {text-align: right; flex: none; max-width: 55%;}
 .es-open {padding: .7rem 0; border-bottom: 1px solid #E6E8EB;}
@@ -217,6 +225,10 @@ def init_state() -> None:
     ss.setdefault("counts", {"ask": 0, "lookup": 0})
     ss.setdefault("result", None)
     ss.setdefault("admin_ok", False)
+    ss.setdefault("draft", None)       # AI 가 만든 변경안. 확인 버튼을 누르기 전에는 아무것도 바꾸지 않는다
+    for key, value in OPT_DEFAULTS.items():
+        ss.setdefault(key, value)
+        ss[key] = ss[key]              # 조건 화면이 잠시 안 보여도 고른 값이 지워지지 않게 한다
 
 
 def today_kst() -> date:
@@ -358,6 +370,7 @@ def step_trip() -> None:
     if st.button("다음: 테마 고르기 ➡️", type="primary", width="stretch", key="trip_next"):
         ss.trip = {"days": days, "style": style}
         ss.editing = False
+        ss.draft = None
         ss.result = None
         for item in ss.cart.values():
             if item["day"] and item["day"] > len(days):
@@ -448,78 +461,206 @@ def store_card(store: dict) -> None:
                 st.rerun()
 
 
+# ---------------------------------------------------------------------------
+# 말로 짜는 AI 비서: 요청 → 변경안 → 사용자가 확인 → 기존 설정에 반영
+# ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
-def ai_budget() -> dict:
-    return {"day": None, "used": 0}
+def ai_limit() -> ai_client.DailyLimit:
+    return ai_client.DailyLimit(MAX_AI_PER_DAY)
+
+
+def has_ai_key() -> bool:
+    return bool(str(secrets.get("GEMINI_API_KEY") or "").strip())
 
 
 def ai_key() -> str:
     """하루 전체 호출 한도 안에서만 키를 내준다."""
-    key = str(secrets.get("GEMINI_API_KEY") or "").strip()
-    budget = ai_budget()
-    if budget["day"] != today_kst():
-        budget.update(day=today_kst(), used=0)
-    if not key or budget["used"] >= MAX_AI_PER_DAY:
+    if not has_ai_key() or not ai_limit().take(today_kst()):
         return ""
-    budget["used"] += 1
-    return key
+    return str(secrets["GEMINI_API_KEY"]).strip()
 
 
-def apply_request(text: str, region: str | None) -> None:
-    """자연어 요청을 해석해 장바구니와 조건에 반영한다."""
-    region = region or timetable.guess_region(text)
-    if region not in regions:
-        ss.ask_note = ("warning", "📍 지역을 먼저 골라 주세요. 요청에 지역 이름을 함께 적어도 됩니다.")
-        return
+def ai_context() -> dict:
+    """AI 해석과 검사에 쓰는 현재 화면 상태. 테마는 이미 등록된 것만 넘기고, 여기서 매장 사이트를 조회하지 않는다."""
+    catalog = {}
+    for t in approved_themes:
+        store = stores_by_id.get(t.get("store_id")) or {}
+        catalog[t["id"]] = {"id": t["id"], "name": t.get("name"), "store": store.get("name") or "", "region": store.get("region"), "genre": t.get("genre"), "min": t.get("duration_min"), "store_id": t.get("store_id")}
+    for tid, item in ss.cart.items():
+        store = stores_by_id.get(item["store_id"]) or {}
+        catalog.setdefault(tid, {"id": tid, "name": item["name"], "store": store.get("name") or "", "region": store.get("region"), "store_id": item["store_id"]})
+    trip = [dict(d) for d in ss.trip["days"]] if ss.trip else None
+    options = {name: ss[widget] for name, widget in OPT_WIDGETS.items()}
+    return {"today": today_kst(), "trip": trip, "options": options, "style": (ss.trip or {}).get("style") or "tight", "cart": {k: v["name"] for k, v in ss.cart.items()}, "catalog": list(catalog.values())}
+
+
+def ask_ai(text: str) -> None:
+    ss.draft, ss.ask_note = None, None
     if ss.counts["ask"] >= MAX_ASKS:
         ss.ask_note = ("warning", "이번 접속에서 쓸 수 있는 요청 횟수를 넘었습니다. 아래에서 직접 골라 주세요.")
         return
     ss.counts["ask"] += 1
-    ss.next_region = region
-    loaded = load_many([x["id"] for x in stores_in(region)])
-    themes = {t["id"]: (sid, t) for sid, (items, _) in loaded.items() for t in items}
-    catalog = [
-        {"id": tid, "name": t["name"], "store": stores_by_id[sid]["name"], "genre": t.get("genre"), "min": t.get("duration_min"), "fear": t.get("fear_level"), "level": t.get("difficulty")}
-        for tid, (sid, t) in themes.items()
-    ]
-    intent, source = llm.parse_request(text, catalog, [d["date"] for d in ss.trip["days"]], ai_key(), str(secrets.get("GEMINI_MODEL") or "") or None)
-
-    done = []
-    for tid in intent["exclude_ids"]:
-        if ss.cart.pop(tid, None):
-            done.append(f"➖ {themes[tid][1]['name']} 빼기")
-    for tid in intent["theme_ids"]:
-        day = intent["pins"].get(tid)
-        ss.cart[tid] = {"store_id": themes[tid][0], "name": themes[tid][1]["name"], "day": day}
-        done.append(f"🎫 {themes[tid][1]['name']}" + (f" ({day}일차)" if day else ""))
-    if intent["players"]:
-        ss.opt_players = intent["players"]
-        done.append(f"👥 {intent['players']}명")
-    if intent["mode"]:
-        ss.opt_mode = intent["mode"]
-        done.append(MODE_LABELS[intent["mode"]])
-    for meal, name in (("lunch", "점심"), ("dinner", "저녁")):
-        if intent[meal] is not None:
-            ss[f"opt_{meal}"] = intent[meal]
-            done.append(f"🍽️ {name} " + ("챙기기" if intent[meal] else "건너뛰기"))
-    if intent["style"]:
-        ss.trip["style"] = intent["style"]
-        done.append(STYLE_LABELS[intent["style"]].replace("이 좋아요", ""))
-    for day, window in intent["windows"].items():
-        target = ss.trip["days"][day - 1]
-        target.update({k: v for k, v in window.items() if v})
-        done.append(f"⏰ {day}일차 {window_text(target)}")
-    ss.result = None
-    if done:
-        ss.ask_note = ("success", "이렇게 이해했어요: " + ", ".join(x.replace(" ", NBSP) for x in done))
+    key = ai_key()
+    draft, problem = ai_request.parse_request(text, ai_context(), key, str(secrets.get("GEMINI_MODEL") or "") or None)
+    if problem and has_ai_key():
+        if not key:
+            problem = "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다."
+        ss.ask_note = ("warning", f"🤖 {problem} 간단한 표현만 읽었으니 아래 내용을 꼭 확인해 주세요.")
+    if ai_request.has_changes(draft) or draft["questions"] or draft["rejected"] or draft["unsupported"]:
+        ss.draft = draft
     else:
-        ss.ask_note = ("warning", "요청에서 테마나 조건을 찾지 못했습니다. 테마 이름을 정확히 적거나 아래에서 골라 주세요.")
-    extra = []
-    if intent["unknown"]:
-        extra.append("찾지 못한 이름: " + ", ".join(intent["unknown"]))
-    if source not in ("ai", "rules"):
-        extra.append(source + " 간단한 표현만 해석했습니다.")
-    ss.ask_extra = " ".join(extra)
+        ss.ask_note = ("warning", "요청에서 테마나 조건을 찾지 못했습니다. 예시처럼 적거나 아래에서 직접 골라 주세요.")
+
+
+def option_text(name: str, value) -> str:
+    return {
+        "players": lambda: f"👥 {value}명",
+        "mode": lambda: MODE_LABELS[value],
+        "slack_min": lambda: f"⚡ 패기 {value}분",
+        "prefer_same_store": lambda: "🏠 같은 매장 이어서" if value else "🏠 매장 순서 상관없음",
+        "max_plans": lambda: f"🏆 플랜 {value}개",
+        "lunch_minutes": lambda: f"{MEALS['lunch']} " + (f"{value}분" if value else "안 비움"),
+        "dinner_minutes": lambda: f"{MEALS['dinner']} " + (f"{value}분" if value else "안 비움"),
+    }[name]()
+
+
+def draft_lines(draft: dict) -> tuple[list[str], list[str]]:
+    """확인 카드의 (바뀌는 조건, 그대로 두는 조건)."""
+    ctx = ai_context()
+    names = {t["id"]: f"{t['name']} ({t['store']})" for t in ctx["catalog"]}
+    changed, kept = [], []
+    dates = draft["trip_dates"] or [d["date"] for d in ctx["trip"] or []]
+    if draft["trip_dates"]:
+        changed.append("📅 여행 날짜 " + ", ".join(engine.date_label_ko(d) for d in dates))
+    for day in ai_request.rebase_days(dates, ctx["trip"]):
+        label, new = engine.date_label_ko(day["date"]), draft["days"].get(day["date"], {})
+        if "earliest" in new or "latest" in new:
+            start, end = ai_request.current_window(day)
+            start, end = new.get("earliest", start), new.get("latest", end)
+            words = [f"{ai_request.clock_text(start)}부터" if start is not None else "", f"{ai_request.clock_text(end)}까지" if end is not None else ""]
+            changed.append(f"⏰ {label} " + " ".join(w for w in words if w))
+        else:
+            kept.append(f"⏰ {label} {window_text(day)}")
+    for tid in draft["add"]:
+        changed.append(f"➕ {names[tid]}")
+    for tid in draft["remove"]:
+        changed.append(f"➖ {names[tid]}")
+    for tid, d in draft["pins"].items():
+        changed.append(f"📌 {names[tid]}: {engine.date_label_ko(d)}에")
+    if ctx["cart"]:
+        kept.append(f"🧺 이미 담은 테마 {len(ctx['cart']) - len(draft['remove'])}개")
+    for name in OPT_WIDGETS:
+        if name in draft["options"]:
+            changed.append(option_text(name, draft["options"][name]))
+        else:
+            kept.append(option_text(name, ctx["options"][name]))
+    (changed if draft["style"] else kept).append(STYLE_LABELS[draft["style"] or ctx["style"]].replace("이 좋아요", ""))
+    return changed, kept
+
+
+def apply_draft(draft: dict) -> None:
+    """사용자가 확인한 변경안을 기존 설정(화면 상태)에 반영한다."""
+    info = {t["id"]: t for t in ai_context()["catalog"]}
+    old_dates = [d["date"] for d in ss.trip["days"]] if ss.trip else []
+    dates = draft["trip_dates"] or old_dates
+    days = ai_request.rebase_days(dates, ss.trip["days"] if ss.trip else None)
+    for day in days:
+        new = draft["days"].get(day["date"], {})
+        for name, field in (("earliest", "start"), ("latest", "end")):
+            if name in new:
+                day[field] = engine.format_clock(new[name])
+    ss.trip = {"days": days, "style": draft["style"] or (ss.trip or {}).get("style") or "tight"}
+    ss.editing = False
+    for name, value in draft["options"].items():
+        ss[OPT_WIDGETS[name]] = value
+    for item in ss.cart.values():
+        if item["day"]:
+            old = old_dates[item["day"] - 1]
+            item["day"] = dates.index(old) + 1 if old in dates else None
+    for tid in draft["remove"]:
+        ss.cart.pop(tid, None)
+    for tid in draft["add"]:
+        if tid in info:
+            ss.cart[tid] = {"store_id": info[tid]["store_id"], "name": info[tid]["name"], "day": None}
+    for tid, d in draft["pins"].items():
+        if tid in ss.cart:
+            ss.cart[tid]["day"] = dates.index(d) + 1
+    if draft["add"] and not ss.get("region"):
+        ss.next_region = info[draft["add"][0]].get("region")
+    ss.result, ss.draft, ss.ask_note = None, None, None
+
+
+def list_html(title: str, items: list[str]) -> str:
+    return f'<b>{esc(title)}</b><div class="es-list">' + "".join(f"<div>{esc(x)}</div>" for x in items) + "</div>"
+
+
+def show_draft() -> None:
+    draft = ss.draft
+    changed, kept = draft_lines(draft) if ai_request.has_changes(draft) else ([], [])
+    with st.container(border=True, key="ai_card"):
+        st.markdown("#### 🤖 이렇게 이해했어요")
+        if changed:
+            show_html(list_html("✏️ 바뀌는 조건", changed))
+        if draft["questions"]:
+            st.warning("❓ 확인이 필요해요\n" + "".join(f"\n- {plain(q)}" for q in draft["questions"]) + "\n\n위 글에 답을 덧붙여 다시 보내 주세요.")
+        if draft["rejected"]:
+            st.warning("⚠️ 반영하지 않은 내용\n" + "".join(f"\n- {plain(x)}" for x in draft["rejected"]))
+        if draft["unsupported"]:
+            st.info("🚫 이 앱이 하지 않는 일\n" + "".join(f"\n- {plain(x)}" for x in draft["unsupported"]))
+        if kept:
+            with st.expander("📎 그대로 두는 조건"):
+                show_html(list_html("말씀하지 않은 조건은 지금 설정을 유지합니다", kept))
+        clear = not draft["questions"] and not draft["rejected"]
+        ready = bool(changed) and bool(ss.trip or draft["trip_dates"])
+        if ready:
+            left = [t for t in ss.cart if t not in draft["remove"]] + draft["add"]
+            calculate = clear and bool(left)
+            label = "✅ 맞아요, 일정 계산하기" if calculate else "✅ 맞아요, 반영하기" if clear else "✅ 이해한 내용만 반영하기"
+            if st.button(label, type="primary", width="stretch", key="ai_confirm"):
+                apply_draft(draft)
+                if calculate:
+                    with st.spinner("🧩 일정을 맞추는 중입니다"):
+                        run_schedule()
+                    ss.flash = "조건을 반영하고 일정을 계산했습니다. 아래에서 확인하세요."
+                else:
+                    ss.flash = "조건을 반영했습니다." + ("" if ss.cart else " 이제 테마를 골라 주세요.")
+                st.rerun()
+        if st.button("✖️ 취소", width="stretch", key="ai_cancel"):
+            ss.draft = None
+            st.rerun()
+
+
+def plain(text: str) -> str:
+    """AI 와 이용자의 글이 링크나 그림 같은 마크다운으로 바뀌지 않게 한다."""
+    return re.sub(r"([\\`*_{}\[\]()#+!|<>~$:])", r"\\\1", text.replace("\n", " "))
+
+
+def step_ask() -> None:
+    st.subheader("💬 말로 일정 짜기")
+    st.caption("글로 적기 어려우면 건너뛰고 아래에서 직접 골라도 됩니다.")
+    with st.form("ask_form", border=False):
+        text = st.text_area(
+            "요청",
+            key="ask_text",
+            max_chars=ai_request.MAX_INPUT,
+            height=100,
+            placeholder="예: 21일 오후 1시부터, 저녁은 한 시간 먹고 택시로 다닐래. 잉카랑 접견 하고 싶어.",
+            label_visibility="collapsed",
+        )
+        if has_ai_key():
+            st.caption("🔒 입력한 내용은 Google AI로 전송되니 개인정보를 적지 마세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다.")
+        else:
+            st.caption("지금은 AI가 꺼져 있어 테마 이름, 인원, 식사처럼 간단한 표현만 읽습니다.")
+        asked = st.form_submit_button("✨ 조건으로 바꾸기", type="primary", width="stretch")
+    if asked and text.strip():
+        with st.spinner("💭 요청을 읽는 중입니다"):
+            ask_ai(text)
+        st.rerun()
+    if ss.get("ask_note"):
+        level, message = ss.ask_note
+        getattr(st, level)(message)
+    if ss.draft:
+        show_draft()
 
 
 def stores_in(region: str) -> list[dict]:
@@ -534,31 +675,6 @@ def step_pick() -> None:
     if ss.get("region") not in regions:
         ss.region = None
     region = st.pills("지역", regions, key="region", label_visibility="collapsed")
-
-    st.subheader("💬 말로 한 번에 고르기")
-    with st.form("ask_form", border=False):
-        text = st.text_area(
-            "요청",
-            key="ask_text",
-            max_chars=llm.MAX_INPUT,
-            height=100,
-            placeholder="예: 대구 서울이스케이프룸 접견이랑 만찬, 지구별 잉카 하고 싶어. 잉카는 첫날에. 저녁은 꼭 먹고 2명이서 택시로 다닐래.",
-            label_visibility="collapsed",
-        )
-        asked = st.form_submit_button("✨ 이대로 골라 줘", type="primary")
-    if not secrets.get("GEMINI_API_KEY"):
-        st.caption("지금은 테마 이름, 인원, 식사, 시간처럼 간단한 표현만 알아듣습니다.")
-    else:
-        st.caption("입력한 글은 해석을 위해 Google Gemini로 보내집니다. 개인정보는 적지 마세요.")
-    if asked and text.strip():
-        with st.spinner("💭 매장 시간표를 확인하고 요청을 읽는 중입니다"):
-            apply_request(text, region)
-        st.rerun()
-    if ss.get("ask_note"):
-        level, message = ss.ask_note
-        getattr(st, level)(message)
-        if ss.get("ask_extra"):
-            st.caption(ss.ask_extra)
 
     st.subheader("🏠 매장에서 고르기")
     if not region:
@@ -717,18 +833,16 @@ def step_options() -> None:
                 st.rerun()
 
     st.subheader("⚙️ 조건")
-    ss.setdefault("opt_players", 2)
-    ss.setdefault("opt_mode", "transit")
     c1, c2 = st.columns(2)
     c1.number_input("👥 인원", min_value=1, max_value=10, step=1, key="opt_players")
     c2.selectbox("이동 수단", list(MODE_LABELS), format_func=MODE_LABELS.get, key="opt_mode")
-    c1, c2 = st.columns(2)
-    c1.checkbox("🍚 점심 시간 비우기", key="opt_lunch")
-    c2.checkbox("🍽️ 저녁 시간 비우기", key="opt_dinner")
+    for col, (meal, name) in zip(st.columns(2), MEALS.items()):
+        choices = sorted({*MEAL_CHOICES, ss[f"opt_{meal}"]})
+        col.selectbox(f"{name} 시간", choices, format_func=lambda v: f"{v}분 비우기" if v else "안 비움", key=f"opt_{meal}")
     with st.expander("🔧 세부 조건"):
-        st.selectbox("식사 시간", [30, 45, 60, 90], index=2, format_func=lambda v: f"{v}분", key="opt_meal_min")
-        st.slider("패기 허용 (분)", 0, 20, 0, key="opt_slack", help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 빡센 테마에는 적용하지 않습니다.")
-        st.selectbox("보여줄 플랜 수", [3, 4, 5], key="opt_max_plans")
+        st.slider("패기 허용 (분)", 0, 20, key="opt_slack", help="테마를 일찍 깨고 나온다고 보고 다음 테마와 겹쳐도 되는 시간입니다. 빡센 테마에는 적용하지 않습니다.")
+        st.checkbox("🏠 같은 매장 테마를 이어서 배치", key="opt_same_store")
+        st.selectbox("보여줄 플랜 수", [1, 2, 3, 4, 5], key="opt_max_plans")
     if st.button("🔍 최적 플랜 찾기", type="primary", width="stretch", key="run_btn", disabled=not ss.cart):
         with st.spinner("🧩 일정을 맞추는 중입니다"):
             run_schedule()
@@ -753,7 +867,7 @@ def run_schedule() -> None:
     resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
     base = dict(
         slack_min=ss.opt_slack, mode=ss.opt_mode, players=ss.opt_players, max_plans=ss.opt_max_plans, time_limit_s=1.5,
-        lunch_minutes=ss.opt_meal_min if ss.opt_lunch else 0, dinner_minutes=ss.opt_meal_min if ss.opt_dinner else 0,
+        lunch_minutes=ss.opt_lunch, dinner_minutes=ss.opt_dinner, prefer_same_store=ss.opt_same_store,
     )
     variants: list[tuple[dict, str]] = [({}, "")]
     if ss.trip["style"] == "relaxed":
@@ -845,6 +959,7 @@ st.markdown("날짜와 하고 싶은 방탈출을 알려 주시면, 시간표와
 tab1, tab2, tab3 = st.tabs(["🗓️ 일정 짜기", "📦 제보·데이터 현황", "🔐 운영진"])
 
 with tab1:
+    step_ask()
     if ss.editing or not ss.trip:
         step_trip()
     else:

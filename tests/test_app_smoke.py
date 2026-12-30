@@ -72,10 +72,14 @@ def start(kind: str = "1박 2일", style: str = "tight", **secrets: str) -> AppT
     return run(at)
 
 
-def ask(at: AppTest, text: str) -> AppTest:
+def ask(at: AppTest, text: str, confirm: bool = True) -> AppTest:
     at.text_area(key="ask_text").set_value(text)
-    next(b for b in at.button if "골라 줘" in b.label).click()
-    return run(at)
+    next(b for b in at.button if "조건으로 바꾸기" in b.label).click()
+    run(at)
+    if confirm:
+        at.button(key="ai_confirm").click()
+        run(at)
+    return at
 
 
 SEVEN = "대구에서 루나빌리지, 접견, 만찬, 오모테나시, 춘단화, 잉카, 펭귄키우기 하고 싶어"
@@ -89,8 +93,11 @@ def test_schedule_comes_first_and_example_is_gone():
 
 
 def test_natural_request_to_plans():
-    at = ask(start(), SEVEN + ". 잉카는 둘째 날에, 2명")
-    assert any("이렇게 이해했어요" in s.value for s in at.success)
+    at = ask(start(), SEVEN + ". 잉카는 둘째 날에, 2명", confirm=False)
+    assert any("이렇게 이해했어요" in m.value for m in at.markdown)
+    assert at.session_state["cart"] == {} and at.session_state["result"] is None   # 확인 전에는 그대로
+    at.button(key="ai_confirm").click()
+    run(at)
     assert len(at.session_state["cart"]) == 7 and at.session_state["cart"]["earth_inca"]["day"] == 2
     at.button(key="run_btn").click()
     run(at)

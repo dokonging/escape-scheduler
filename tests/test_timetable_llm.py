@@ -147,24 +147,6 @@ def test_rules_understand_common_requests():
     assert (r["theme_ids"], r["exclude_ids"], r["dinner"]) == (["a"], ["b"], False)
 
 
-def test_ai_output_is_whitelisted(monkeypatch):
-    bad = {"theme_ids": ["a", "없는id", 3], "pins": [{"theme_id": "c", "day": 9}, {"theme_id": "b", "day": 2}], "players": 99, "mode": "rocket", "dinner": "yes", "windows": [{"day": 1, "start": "14:00", "end": "99:99"}], "unknown": ["모르는 테마"]}
-    monkeypatch.setattr(llm, "_json", lambda *a, **k: bad)
-    r, source = llm.parse_request("아무거나", CATALOG, DAYS, key="k")
-    assert source == "ai" and r["theme_ids"] == ["a", "b"] and r["pins"] == {"b": 2}
-    assert r["players"] is None and r["mode"] is None and r["dinner"] is None
-    assert r["windows"] == {1: {"start": "14:00", "end": None}} and r["unknown"] == ["모르는 테마"]
-
-
-def test_ai_failure_falls_back_to_rules(monkeypatch):
-    def fail(*a, **k):
-        raise llm.LLMError("AI 무료 사용량을 잠시 넘었습니다.")
-
-    monkeypatch.setattr(llm, "_json", fail)
-    r, source = llm.parse_request("접견 하고 싶어", CATALOG, DAYS, key="k")
-    assert r["theme_ids"] == ["a"] and "사용량" in source
-
-
 def test_extracted_slots_must_exist_in_page(monkeypatch):
     monkeypatch.setattr(llm, "_json", lambda *a, **k: {"themes": [{"name": "유령", "duration_min": 60, "slots": ["10:00", "23:30"]}]})
     assert [s["time"] for s in llm.extract_themes("유령 60분 10:00 예약", "k")[0]["slots"]] == ["10:00"]

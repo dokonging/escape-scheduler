@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-70%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-100%20passed-brightgreen)
 
 ---
 
@@ -30,7 +30,7 @@
 
 | 탭 | 하는 일 |
 | --- | --- |
-| **🗓️ 일정 짜기** | ① 날짜·가능 시간·스타일(빡센/여유로운) → ② 지역 → 매장 → 테마 (버튼 또는 자연어) → ③ 조건 → 플랜 비교 |
+| **🗓️ 일정 짜기** | ① 날짜·가능 시간·스타일(빡센/여유로운) → ② 지역 → 매장 → 테마 (버튼으로 고르거나 말로 입력) → ③ 조건 → 플랜 비교 |
 | **제보·데이터 현황** | 저장소 상태(로컬/Supabase), 승인된 테마, 제보 처리 상태 |
 | **운영진** | `ADMIN_PASSWORD` 인증 후 제보 승인(정식 DB 반영) / 반려 |
 
@@ -43,11 +43,19 @@
 - `robots.txt` 가 막은 경로는 조회하지 않습니다. 예: 플러스이스케이프는 `/api/` 가 금지되어 확인해 둔 시간표를 씁니다.
 - 이용자가 넣은 URL 은 공인 IP 의 http/https 만 허용하고, 리다이렉트마다 다시 검사합니다.
 
-### 자연어 입력 (`llm.py`)
+### 말로 짜는 AI 비서 (`ai/`)
 
-- Gemini 는 문장을 **조건으로 바꾸는 일만** 합니다. 일정 계산과 검증은 `engine.py` 가 합니다.
-- 응답은 허용된 테마 id·범위만 통과시키고, 페이지에서 뽑은 시각은 원문에 실제로 있는 것만 인정합니다.
-- 키가 없거나 호출이 실패하면 규칙 해석으로 이어집니다. 접속당 30회, 하루 전체 300회로 제한합니다.
+```
+평소 말투의 요청 → Gemini 가 조건(JSON)으로 변환 → 코드가 검사 → 확인 카드 → 사용자가 확인 → engine.py 가 계산·검증
+```
+
+- AI 는 문장을 **조건으로 바꾸는 일만** 합니다. 시간·이동·비용 계산과 검증은 `engine.schedule()`과 `validate_plan()`이 합니다.
+- `ai/parse_request.py` 가 AI 의 값을 모두 다시 검사합니다. 등록되지 않은 테마, 지난 날짜, 잘못된 시각은 받지 않고 이유를 보여 줍니다.
+- 모호하면 되묻고, 말하지 않은 조건은 현재 설정을 유지합니다. **확인 버튼을 누르기 전에는 아무것도 바뀌지 않습니다.**
+- 키가 없거나 오류가 나면 간단한 규칙 해석(`llm.parse_rules`)으로 이어지고, 버튼으로 고르는 기능은 그대로 동작합니다.
+- 제한: 글 500자, 접속당 20회, 앱 전체 하루 300회. 횟수는 서버 메모리에 있어 앱이 재시작되면 0부터 다시 셉니다.
+- 모델은 `ai/client.py` 의 `DEFAULT_MODEL` 한 곳에서 바꿉니다(Secrets 의 `GEMINI_MODEL` 로도 가능).
+- 알려진 한계: 엔진이 식사 시간을 모든 날에 똑같이만 배치하므로, 날짜마다 다른 식사 요청은 되묻습니다.
 
 ### 조건 옵션
 
@@ -71,6 +79,7 @@
 escape-scheduler/
 ├── app.py                        # Streamlit UI (3개 탭)
 ├── engine.py                     # ★ 핵심 스케줄링 엔진 (UI 코드 0줄, 순수 Python)
+├── ai/                           # 말로 짜는 AI 비서: client.py(Gemini 호출) · parse_request.py(조건 변환·검사)
 ├── storage.py                    # 데이터 계층: Supabase 실DB ↔ 로컬 JSON 자동 전환
 ├── api_clients.py                # 카카오 로컬/모빌리티 API + 하버사인 추정 + 캐시/폴백
 ├── schema.sql                    # Supabase(PostgreSQL) 테이블 3개 + RLS 정책
@@ -115,7 +124,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 70개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 100개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -316,7 +325,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-70 passed
+100 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -338,7 +347,8 @@ $ python tests/test_engine.py
 | `test_validator_detects_violation` | 검증기가 잘못된 타임표를 잡아냄 |
 | `test_storage.py` (12) | 제보 pending → 승인 → 정식 DB(+새 매장) · 반려 · 오류 · Supabase 장애 시 시드 표시·복구 · 시드/DB 병합 · GRANT 확인 · row 왕복 변환 |
 | `test_api_clients.py` (13) | 하버사인 · 이동수단별 추정 순서 · 카카오 로컬/모빌리티 파싱·오류 · 테이블 최우선 · 캐시 · 모빌리티 택시 |
-| `test_timetable_llm.py` (25) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 · AI 응답 검증 |
+| `test_timetable_llm.py` (23) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
+| `test_ai_assistant.py` (32) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
 | `test_app_smoke.py` (8) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
