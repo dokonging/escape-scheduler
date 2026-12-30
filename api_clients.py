@@ -1,0 +1,367 @@
+"""api_clients.py — 외부 지도 API(카카오 로컬/모빌리티) 연동 + 이동시간 추정 · 폴백.
+
+- ``KAKAO_REST_API_KEY`` 가 있으면
+  - **카카오 로컬 API**(`dapi.kakao.com/v2/local/...`)로 매장 주소·좌표 조회(좌표가 null 인 매장 보완)
+  - 좌표가 모두 있으면 **하버사인 거리 기반 이동시간 추정**
+  - (선택, ``KAKAO_MOBILITY_REST_API_KEY`` 또는 같은 키) **카카오모빌리티 길찾기**로 택시 실측 시간
+- 키가 없거나 호출 실패 시 → **내장 매장 간 이동시간 테이블(engine.TravelResolver)** 로 자동 폴백.
+- 결과는 ``travel_cache``(Supabase 테이블 또는 로컬 메모리)에 캐싱해 무료 할당량을 아낀다.
+
+주의: 코로리·빠방 등 외부 서비스의 약관상 무단 크롤링은 하지 않습니다. 이 모듈은 공식 지도 API만 사용합니다.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping
+
+try:
+    import requests
+except Exception:  # pragma: no cover  # noqa: BLE001
+    requests = None  # type: ignore[assignment]
+
+import engine
+
+
+class KakaoApiError(RuntimeError):
+    """카카오 API 호출 실패."""
+
+
+# ---------------------------------------------------------------------------
+# 하버사인 + 속도 기반 추정
+# ---------------------------------------------------------------------------
+WALK_SPEED_KMH = 4.5
+TRANSIT_SPEED_KMH = 16.0
+TRANSIT_WAIT_MIN = 8.0
+TAXI_SPEED_KMH = 22.0
+TAXI_BASE_MIN = 4.0
+SHORT_TRIP_KM = 0.6  # 이보다 짧으면 대중교통도 도보로 처리
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """두 좌표 사이 직선거리(km)."""
+    r = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def estimate_minutes_from_coords(store_a: Mapping[str, Any], store_b: Mapping[str, Any], mode: str = "transit") -> tuple[float, dict[str, Any]]:
+    """좌표만 있을 때 이동수단별 이동시간 추정(분, 올림). 도로 우회를 감안해 직선거리 × 1.25 배율."""
+    lat1, lng1 = store_a.get("lat"), store_a.get("lng")
+    lat2, lng2 = store_b.get("lat"), store_b.get("lng")
+    if None in (lat1, lng1, lat2, lng2):
+        raise ValueError("좌표가 없는 매장입니다.")
+    straight = haversine_km(float(lat1), float(lng1), float(lat2), float(lng2))
+    road_km = straight * 1.25
+    if mode == "walk":
+        minutes = road_km / WALK_SPEED_KMH * 60.0
+    elif mode == "taxi":
+        minutes = road_km / TAXI_SPEED_KMH * 60.0 + TAXI_BASE_MIN
+    else:  # transit
+        if road_km < SHORT_TRIP_KM:
+            minutes = road_km / WALK_SPEED_KMH * 60.0
+        else:
+            minutes = road_km / TRANSIT_SPEED_KMH * 60.0 + TRANSIT_WAIT_MIN
+    minutes = float(max(1, math.ceil(minutes)))
+    return minutes, {
+        "source": "haversine_estimate",
+        "estimated": True,
+        "distance_km": round(road_km, 2),
+        "straight_km": round(straight, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 카카오 로컬 API (주소/키워드 검색)
+# ---------------------------------------------------------------------------
+class KakaoLocalClient:
+    BASE = "https://dapi.kakao.com/v2/local"
+
+    def __init__(self, rest_api_key: str, timeout: float = 5.0, session: Any | None = None):
+        if requests is None:
+            raise KakaoApiError("requests 패키지가 필요합니다.")
+        self.rest_api_key = rest_api_key
+        self.timeout = timeout
+        self._session = session or requests.Session()
+
+    def _get(self, path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        url = f"{self.BASE}{path}"
+        try:
+            res = self._session.get(url, params=dict(params), headers={"Authorization": f"KakaoAK {self.rest_api_key}"}, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise KakaoApiError(f"카카오 로컬 API 네트워크 오류: {exc}") from exc
+        if res.status_code != 200:
+            raise KakaoApiError(f"카카오 로컬 API 오류 {res.status_code}: {res.text[:200]}")
+        return res.json()
+
+    def search_address(self, query: str, size: int = 5) -> list[dict[str, Any]]:
+        data = self._get("/search/address.json", {"query": query, "size": size})
+        out = []
+        for doc in data.get("documents", []):
+            road = doc.get("road_address") or {}
+            out.append(
+                {
+                    "address": road.get("address_name") or doc.get("address_name"),
+                    "address_name": doc.get("address_name"),
+                    "lat": float(doc["y"]),
+                    "lng": float(doc["x"]),
+                    "source": "kakao_local_address",
+                }
+            )
+        return out
+
+    def search_keyword(self, query: str, x: float | None = None, y: float | None = None, radius: int | None = None, size: int = 5) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"query": query, "size": size}
+        if x is not None and y is not None:
+            params.update({"x": x, "y": y, "sort": "distance"})
+            if radius:
+                params["radius"] = radius
+        data = self._get("/search/keyword.json", params)
+        out = []
+        for doc in data.get("documents", []):
+            out.append(
+                {
+                    "name": doc.get("place_name"),
+                    "address": doc.get("road_address_name") or doc.get("address_name"),
+                    "address_name": doc.get("address_name"),
+                    "lat": float(doc["y"]),
+                    "lng": float(doc["x"]),
+                    "phone": doc.get("phone"),
+                    "place_url": doc.get("place_url"),
+                    "source": "kakao_local_keyword",
+                }
+            )
+        return out
+
+    def geocode_store(self, store: Mapping[str, Any]) -> dict[str, Any] | None:
+        """매장 주소 → 좌표. 실패하면 매장명으로 키워드 검색."""
+        address = store.get("address")
+        if address:
+            try:
+                hits = self.search_address(str(address), size=1)
+                if hits:
+                    return hits[0]
+            except KakaoApiError:
+                pass
+        name = store.get("name")
+        if name:
+            try:
+                hits = self.search_keyword(str(name), size=1)
+                if hits:
+                    hit = hits[0]
+                    hit["source"] = "kakao_local_keyword"
+                    return hit
+            except KakaoApiError:
+                pass
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 카카오모빌리티 길찾기 (선택)
+# ---------------------------------------------------------------------------
+class KakaoDirectionsClient:
+    BASE = "https://apis-navi.kakao.com/v1/directions"
+
+    def __init__(self, rest_api_key: str, timeout: float = 6.0, session: Any | None = None):
+        if requests is None:
+            raise KakaoApiError("requests 패키지가 필요합니다.")
+        self.rest_api_key = rest_api_key
+        self.timeout = timeout
+        self._session = session or requests.Session()
+
+    def route(self, store_a: Mapping[str, Any], store_b: Mapping[str, Any]) -> dict[str, Any]:
+        """자동차 경로 요약(분). 실패 시 KakaoApiError."""
+        params = {
+            "origin": f"{store_a['lng']},{store_a['lat']}",
+            "destination": f"{store_b['lng']},{store_b['lat']}",
+            "priority": "RECOMMEND",
+            "summary": "true",
+        }
+        try:
+            res = self._session.get(self.BASE, params=params, headers={"Authorization": f"KakaoAK {self.rest_api_key}"}, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise KakaoApiError(f"카카오모빌리티 네트워크 오류: {exc}") from exc
+        if res.status_code != 200:
+            raise KakaoApiError(f"카카오모빌리티 오류 {res.status_code}: {res.text[:200]}")
+        data = res.json()
+        routes = data.get("routes") or []
+        if not routes:
+            raise KakaoApiError("경로를 찾지 못했습니다.")
+        summary = routes[0].get("summary") or {}
+        duration_s = summary.get("duration")
+        if duration_s is None:
+            raise KakaoApiError("응답에 duration 이 없습니다.")
+        fare = summary.get("fare") or {}
+        return {
+            "minutes": float(math.ceil(float(duration_s) / 60.0)),
+            "distance_km": round(float(summary.get("distance", 0)) / 1000.0, 2),
+            "taxi_fare": fare.get("taxi"),
+            "source": "kakao_mobility_directions",
+            "estimated": False,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 카카오 연동 + 캐시 + 내장 테이블 폴백을 합친 이동시간 계산기
+# ---------------------------------------------------------------------------
+def _store_key(store: Mapping[str, Any]) -> str:
+    return str(store.get("address") or store.get("name") or store.get("id") or "")
+
+
+class KakaoTravelResolver(engine.TravelResolver):
+    """``engine.TravelResolver`` 확장:
+
+    1. 같은 매장 → 0
+    2. 내장 테이블에 (쌍, mode) 값이 있으면 그 값(사람이 확인한 값) 최우선
+    3. travel_cache(DB/메모리)에 있으면 사용
+    4. 좌표 있으면: (택시 + 카카오모빌리티 키) 길찾기 → 없으면 하버사인 추정 → travel_cache 저장
+    5. 좌표가 없으면 카카오 로컬 API로 주소→좌표 조회(가능하면) 후 4번 반복, 그래도 없으면 내장 테이블 폴백
+    """
+
+    source_label = "kakao_aware"
+
+    def __init__(
+        self,
+        dataset: Mapping[str, Any] | None = None,
+        storage: Any | None = None,
+        local_client: KakaoLocalClient | None = None,
+        directions_client: KakaoDirectionsClient | None = None,
+    ):
+        super().__init__(dataset)
+        self.storage = storage
+        self.local_client = local_client
+        self.directions_client = directions_client
+        self._coords: dict[str, tuple[float, float]] = {}
+        for s in (dataset or {}).get("stores") or []:
+            if isinstance(s, Mapping) and s.get("id") and s.get("lat") is not None and s.get("lng") is not None:
+                self._coords[str(s["id"])] = (float(s["lat"]), float(s["lng"]))
+        self._memo: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+    def _coords_for(self, store: Mapping[str, Any]) -> tuple[float, float] | None:
+        sid = str(store.get("id") or "")
+        if store.get("lat") is not None and store.get("lng") is not None:
+            return float(store["lat"]), float(store["lng"])
+        if sid in self._coords:
+            return self._coords[sid]
+        if self.local_client is not None:
+            try:
+                hit = self.local_client.geocode_store(store)
+            except Exception:  # noqa: BLE001
+                hit = None
+            if hit:
+                self._coords[sid] = (float(hit["lat"]), float(hit["lng"]))
+                return self._coords[sid]
+        return None
+
+    def lookup(self, store_a: Mapping[str, Any], store_b: Mapping[str, Any], mode: str = "transit") -> tuple[float, dict[str, Any]]:
+        a = store_a.get("id") if isinstance(store_a, Mapping) else store_a
+        b = store_b.get("id") if isinstance(store_b, Mapping) else store_b
+        if a == b:
+            return 0.0, {"source": "same_store", "estimated": False}
+        memo_key = (str(a), str(b), mode)
+        if memo_key in self._memo:
+            return self._memo[memo_key]
+        rev_key = (str(b), str(a), mode)
+        if rev_key in self._memo:  # 대칭성
+            v, meta = self._memo[rev_key]
+            self._memo[memo_key] = (v, meta)
+            return v, meta
+
+        sa = dict(store_a) if isinstance(store_a, Mapping) else {"id": a}
+        sb = dict(store_b) if isinstance(store_b, Mapping) else {"id": b}
+        pair = self.matrix.get(frozenset((a, b)))
+        if pair and pair.get(mode) is not None:
+            res = (float(pair[mode]), {"source": pair.get("_source") or "travel_matrix", "estimated": False, "distance_km": pair.get("_distance_km")})
+            self._memo[memo_key] = res
+            return res
+
+        # 3) travel_cache
+        okey, dkey = _store_key(sa), _store_key(sb)
+        if self.storage is not None:
+            cached = self.storage.get_travel_cache(okey, dkey, mode) or self.storage.get_travel_cache(dkey, okey, mode)
+            if cached and cached.get("duration_min") is not None:
+                payload = cached.get("payload") or {}
+                res = (
+                    float(cached["duration_min"]),
+                    {
+                        "source": cached.get("source") or "travel_cache",
+                        "estimated": bool(payload.get("estimated", cached.get("source") != "kakao_mobility_directions")),
+                        "distance_km": cached.get("distance_km"),
+                        "cached": True,
+                    },
+                )
+                self._memo[memo_key] = res
+                return res
+
+        # 4) 좌표 기반 계산
+        ca, cb = self._coords_for(sa), self._coords_for(sb)
+        if ca and cb:
+            sa_xy = {**sa, "lat": ca[0], "lng": ca[1]}
+            sb_xy = {**sb, "lat": cb[0], "lng": cb[1]}
+            res: tuple[float, dict[str, Any]] | None = None
+            if mode == "taxi" and self.directions_client is not None:
+                try:
+                    r = self.directions_client.route(sa_xy, sb_xy)
+                    res = (float(r["minutes"]), {"source": r["source"], "estimated": False, "distance_km": r.get("distance_km"), "taxi_fare": r.get("taxi_fare")})
+                except Exception:  # noqa: BLE001 - 길찾기 실패 시 추정으로 폴백
+                    res = None
+            if res is None:
+                try:
+                    res = estimate_minutes_from_coords(sa_xy, sb_xy, mode)
+                except ValueError:
+                    res = None
+            if res is not None:
+                if self.storage is not None:
+                    try:
+                        self.storage.set_travel_cache(
+                            okey,
+                            dkey,
+                            mode,
+                            res[0],
+                            distance_km=res[1].get("distance_km"),
+                            source=res[1].get("source"),
+                            payload={"estimated": bool(res[1].get("estimated", True))},
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._memo[memo_key] = res
+                return res
+
+        # 5) 내장 테이블 폴백(쌍의 가장 보수적인 값 / 기본 추정치)
+        res = super().lookup(sa, sb, mode)
+        self._memo[memo_key] = res
+        return res
+
+
+def build_travel_time_fn(
+    dataset: Mapping[str, Any] | None,
+    storage: Any | None = None,
+    secrets: Mapping[str, Any] | None = None,
+    allow_kakao: bool = True,
+) -> KakaoTravelResolver:
+    """app.py · CLI 어디서든 쓰는 이동시간 계산기 팩토리."""
+    sec = dict(secrets or {})
+    local_client = None
+    directions_client = None
+    if allow_kakao and requests is not None:
+        kakao_key = str(sec.get("KAKAO_REST_API_KEY") or "").strip()
+        mobility_key = str(sec.get("KAKAO_MOBILITY_REST_API_KEY") or "").strip() or kakao_key
+        if kakao_key:
+            local_client = KakaoLocalClient(kakao_key)
+            directions_client = KakaoDirectionsClient(mobility_key)
+    return KakaoTravelResolver(dataset, storage=storage, local_client=local_client, directions_client=directions_client)
+
+
+def api_status(secrets: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """UI 표시용 연결 상태."""
+    sec = dict(secrets or {})
+    kakao = bool(str(sec.get("KAKAO_REST_API_KEY") or "").strip())
+    mobility = bool(str(sec.get("KAKAO_MOBILITY_REST_API_KEY") or "").strip())
+    return {
+        "kakao_local": kakao,
+        "kakao_mobility": kakao and (mobility or True),  # 카카오모빌리티는 REST 키로도 시도 가능
+        "requests_installed": requests is not None,
+    }

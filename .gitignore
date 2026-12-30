@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+
+# Streamlit secrets — 절대 GitHub에 올리지 마세요!
+.streamlit/secrets.toml
+
+# 임시 파일
+*.tmp

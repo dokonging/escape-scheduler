@@ -1,0 +1,198 @@
+"""storage.py 테스트 (로컬 JSON 모드 · 제보 → 승인 → 정식 DB 흐름 · Supabase 폴백)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import storage  # noqa: E402
+
+
+@pytest.fixture()
+def data_dir(tmp_path: Path) -> Path:
+    d = tmp_path / "data"
+    shutil.copytree(ROOT / "data", d)
+    (d / "submissions.json").write_text("[]", encoding="utf-8")
+    return d
+
+
+def _sample_theme() -> dict:
+    return {
+        "id": "custom_test1",
+        "name": "테스트 테마",
+        "store_id": "custom_store1",
+        "store_name": "테스트 매장",
+        "region": "대구",
+        "genre": "미분류",
+        "duration_min": 60,
+        "min_players": 2,
+        "max_players": 4,
+        "price_per_person": 25000,
+        "price_note": "1인 25,000원 (사용자 제보)",
+        "time_slots": ["19:00", "20:30"],
+        "open_rule": {"days_before": 14, "time": "00:00"},
+        "booking_url": "https://example.com/booking",
+        "note": "사용자 제보 테마",
+        "difficulty": None,
+        "fear_level": None,
+        "tight": True,
+        "status": "pending",
+        "source": "사용자 제보(운영진 검토 대기)",
+        "store": {"id": "custom_store1", "name": "테스트 매장", "region": "대구", "district": None, "address": "대구 중구 테스트로 1", "lat": None, "lng": None, "booking_url": "https://example.com/booking"},
+    }
+
+
+def test_local_storage_reads_seed_dataset(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    assert st.mode == "local"
+    ds = st.dataset()
+    assert len(ds["themes"]) == 7
+    assert len(ds["stores"]) == 3
+    assert st.list_submissions() == []
+    # dataset 은 복사본이어야 한다(원본 오염 방지)
+    ds["themes"].clear()
+    assert len(st.dataset()["themes"]) == 7
+
+
+def test_submission_pending_then_approve_flow(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    sub = st.add_submission(_sample_theme(), source_url="https://example.com/booking", note="제보 메모")
+    assert sub["status"] == "pending" and sub["id"].startswith("sub_")
+    assert len(st.list_submissions(status="pending")) == 1
+    # 파일에도 저장됨
+    on_disk = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))
+    assert on_disk[0]["status"] == "pending"
+    # pending 제보는 아직 정식 DB(themes)에 없음
+    assert all(t["id"] != "custom_test1" for t in st.list_themes())
+
+    reviewed = st.review_submission(sub["id"], "approved", review_note="확인 완료")
+    assert reviewed["status"] == "approved" and reviewed["reviewed_at"]
+    # 정식 DB에 반영 + 새 매장도 추가
+    ids = [t["id"] for t in st.list_themes()]
+    assert "custom_test1" in ids
+    assert any(s["id"] == "custom_store1" for s in st.dataset()["stores"])
+    assert st.list_submissions(status="pending") == []
+    # themes.json 파일에도 반영
+    disk_themes = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))["themes"]
+    assert any(t["id"] == "custom_test1" and t["status"] == "approved" for t in disk_themes)
+
+
+def test_submission_reject(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    sub = st.add_submission(_sample_theme())
+    out = st.review_submission(sub["id"], "rejected", review_note="중복 제보")
+    assert out["status"] == "rejected" and out["review_note"] == "중복 제보"
+    assert all(t["id"] != "custom_test1" for t in st.list_themes())
+    assert len(st.list_submissions(status="rejected")) == 1
+
+
+def test_review_errors(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    with pytest.raises(KeyError):
+        st.review_submission("sub_없는id", "approved")
+    sub = st.add_submission(_sample_theme())
+    with pytest.raises(ValueError):
+        st.review_submission(sub["id"], "maybe")
+
+
+def test_create_storage_without_secrets_is_local(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ESCAPE_SCHEDULER_DATA_DIR", raising=False)
+    st = storage.create_storage(secrets={}, data_dir=data_dir)
+    assert isinstance(st, storage.LocalStorage) and st.mode == "local"
+    # 예시 파일의 빈 값(SUPABASE_URL="")도 로컬 모드
+    st2 = storage.create_storage(secrets={"SUPABASE_URL": "", "SUPABASE_KEY": ""}, data_dir=data_dir)
+    assert st2.mode == "local"
+
+
+class _FakeQuery:
+    def __init__(self, rows, error):
+        self.rows, self.error = rows, error
+
+    def __getattr__(self, _name):
+        return lambda *a, **k: self
+
+    def execute(self):
+        if self.error:
+            raise self.error
+        return type("Res", (), {"data": self.rows})()
+
+
+class _FakeClient:
+    def __init__(self, rows=(), error=None):
+        self.rows, self.error = list(rows), error
+
+    def table(self, _name):
+        return _FakeQuery(self.rows, self.error)
+
+
+def _supabase(data_dir: Path, client: _FakeClient) -> storage.SupabaseStorage:
+    pytest.importorskip("supabase")
+    return storage.SupabaseStorage("https://abc.supabase.co", "sb_publishable_test", client=client, data_dir=data_dir, cache_ttl_s=0)
+
+
+def test_supabase_invalid_url_falls_back_to_local(data_dir: Path):
+    st = storage.create_storage(secrets={"SUPABASE_URL": "not-a-url", "SUPABASE_KEY": "k"}, data_dir=data_dir)
+    assert st.mode == "local" and st.fallback_reason
+
+
+def test_supabase_read_failure_shows_seed_then_recovers(data_dir: Path):
+    # create_client 는 네트워크 없이 성공하므로 실제 장애는 첫 조회에서 난다 → 앱이 죽지 않아야 한다
+    client = _FakeClient(error=ConnectionError("down"))
+    st = _supabase(data_dir, client)
+    assert len(st.dataset()["themes"]) == 7 and st.fallback_reason
+    client.error = None
+    assert len(st.dataset()["themes"]) == 7 and st.fallback_reason is None
+
+
+def test_supabase_merges_seed_and_db_wins(data_dir: Path):
+    seed = storage.LocalStorage(data_dir).dataset()["themes"][0]
+    changed = storage.theme_to_row({**seed, "price_per_person": 1})
+    added = storage.theme_to_row({**seed, "id": "custom_new", "store_id": "custom_store", "store_name": "새 매장"})
+    ds = _supabase(data_dir, _FakeClient([changed, added])).dataset()
+    by_id = {t["id"]: t for t in ds["themes"]}
+    assert len(by_id) == 8 and by_id[seed["id"]]["price_per_person"] == 1
+    assert any(s["id"] == "custom_store" for s in ds["stores"])
+
+
+def test_supabase_write_failure_is_reported(data_dir: Path):
+    st = _supabase(data_dir, _FakeClient(error=ConnectionError("down")))
+    with pytest.raises(storage.StorageError):
+        st.add_submission(_sample_theme())
+
+
+def test_schema_grants_data_api_access():
+    sql = (Path(storage.__file__).parent / "schema.sql").read_text(encoding="utf-8").lower()
+    for table in ("themes", "submissions", "travel_cache"):
+        assert f"on public.{table}" in sql.split("grant usage on schema")[1]
+
+
+def test_local_travel_cache(data_dir: Path):
+    st = storage.LocalStorage(data_dir)
+    assert st.get_travel_cache("A", "B", "taxi") is None
+    st.set_travel_cache("A", "B", "taxi", 12.0, distance_km=3.1, source="kakao_mobility_directions", payload={"estimated": False})
+    cached = st.get_travel_cache("A", "B", "taxi")
+    assert cached and cached["duration_min"] == 12.0 and cached["source"] == "kakao_mobility_directions"
+
+
+def test_theme_row_roundtrip():
+    ds = json.loads((ROOT / "data" / "themes.json").read_text(encoding="utf-8"))
+    for theme in ds["themes"]:
+        row = storage.theme_to_row(theme)
+        back = storage.row_to_theme(row)
+        assert back["id"] == theme["id"]
+        assert back["name"] == theme["name"]
+        assert back["duration_min"] == theme["duration_min"]
+        assert back["time_slots"] == theme["time_slots"]
+        assert back["open_rule"] == theme["open_rule"]
+        assert back["tight"] == theme["tight"]
+        assert back.get("price_table") == theme.get("price_table")
+        assert back.get("prepay_price_per_person") == theme.get("prepay_price_per_person")
+        assert back["booking_url"] == theme["booking_url"]

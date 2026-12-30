@@ -1,0 +1,6 @@
+# escape-scheduler · requirements
+# Streamlit Community Cloud 는 이 파일을 보고 자동으로 패키지를 설치합니다.
+streamlit>=1.36,<2.0
+requests>=2.31,<3.0
+supabase>=2.7,<3.0
+pytest>=8.0
