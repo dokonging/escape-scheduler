@@ -99,14 +99,26 @@ def _robots(origin: str) -> RobotFileParser:
     return parser
 
 
+NAVER_NOTE = "네이버 예약과 플레이스는 약관에서 자동 수집을 금지해 앱이 읽어 올 수 없습니다. 화면을 캡처해 올리거나 글을 복사해 넣어 주세요."
+
+
+def is_naver(url: str) -> bool:
+    host = urlsplit(url if "://" in url else "https://" + url).netloc.lower()
+    return host.endswith(("naver.com", "naver.me"))
+
+
 def fetch_page(url: str) -> tuple[str, str]:
     """robots.txt 확인 후 페이지를 읽어 (최종 URL, HTML) 을 돌려준다."""
     parts = urlsplit(check_url(url))
+    if is_naver(url):
+        raise TimetableError(NAVER_NOTE)
     if not _robots(f"{parts.scheme}://{parts.netloc}").can_fetch(USER_AGENT, url):
         raise TimetableError("이 매장은 자동 조회를 허용하지 않습니다(robots.txt).")
     status, final, text = _get(url)
     if status != 200:
         raise TimetableError(f"매장 홈페이지가 응답하지 않았습니다(코드 {status}).")
+    if is_naver(final):
+        raise TimetableError(NAVER_NOTE)
     end = urlsplit(final)
     if end.netloc != parts.netloc and not _robots(f"{end.scheme}://{end.netloc}").can_fetch(USER_AGENT, final):
         raise TimetableError("이 매장은 자동 조회를 허용하지 않습니다(robots.txt).")

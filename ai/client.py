@@ -61,9 +61,10 @@ def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
         raise AIError("server", "AI 서버에 연결하지 못했습니다.") from None
 
 
-def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None) -> dict[str, Any]:
-    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진."""
-    with _session(key, PHOTO_TIMEOUT_S if image else TIMEOUT_S) as client:
+def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None, long: bool = False) -> dict[str, Any]:
+    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진, ``long`` 은 답이 긴 일."""
+    long = long or bool(image)
+    with _session(key, PHOTO_TIMEOUT_S if long else TIMEOUT_S) as client:
         from google.genai import types
 
         text = client.models.generate_content(
@@ -73,7 +74,7 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
                 system_instruction=system,
                 response_mime_type="application/json",
                 response_json_schema=schema,
-                max_output_tokens=PHOTO_TOKENS if image else MAX_OUTPUT_TOKENS,
+                max_output_tokens=PHOTO_TOKENS if long else MAX_OUTPUT_TOKENS,
             ),
         ).text
     try:

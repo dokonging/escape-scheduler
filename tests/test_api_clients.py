@@ -312,3 +312,22 @@ def test_escape_rooms_are_found_and_matched_by_place_id():
     names = [h["name"] for h in client.find_escape_rooms("서울 홍대")]
     assert len(names) == 15 and "마지막" in names and "보드게임카페" not in names
     assert client.geocode_store({"name": "내가 적은 이름", "kakao_id": "5"})["lat"] == 37.05   # 이름이 달라도 장소 번호로 찾는다
+
+
+def test_rest_leaves_out_stores_of_known_areas(monkeypatch):
+    hit = lambda i, address, lat, lng: {"id": i, "name": f"방탈출{i}", "category": "방탈출카페", "address": address, "address_name": address, "lat": lat, "lng": lng}  # noqa: E731
+    hongdae = [hit("h1", "서울 마포구 서교동 1", 37.555, 126.923), hit("h2", "서울 마포구 서교동 2", 37.556, 126.924)]
+    gangnam, gangseo = hit("g", "서울 강남구 역삼동 1", 37.50, 127.03), hit("s", "서울 강서구 화곡동 1", 37.54, 126.84)
+    answers = {"서울": [*hongdae, gangnam], "서울 강서구": [gangseo, hit("b", "경기 부천시 1", 37.5, 126.78)], "서울 홍대": [*hongdae, gangseo]}   # 이름 검색에 먼 곳이 섞여도
+    client = api_clients.KakaoLocalClient("k", session=object())
+    monkeypatch.setattr(client, "find_escape_rooms", lambda place: answers.get(place, []))
+    assert [h["id"] for h in client.find_rest("서울", ["홍대", "강남"])] == ["s"]
+
+    def broken(place):
+        if place == "서울 홍대":
+            raise api_clients.KakaoApiError("429")
+        return answers.get(place, [])
+
+    monkeypatch.setattr(client, "find_escape_rooms", broken)
+    with pytest.raises(api_clients.KakaoApiError):   # 뺄 매장을 모르면 잘못된 목록을 보여 주지 않는다
+        client.find_rest("서울", ["홍대", "강남"])

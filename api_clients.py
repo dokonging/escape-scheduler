@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping
 
 try:
@@ -21,6 +22,7 @@ except Exception:  # pragma: no cover  # noqa: BLE001
     requests = None  # type: ignore[assignment]
 
 import engine
+import regions as region_tools
 
 
 class KakaoApiError(RuntimeError):
@@ -88,7 +90,7 @@ class KakaoLocalClient:
         self._session = session or requests.Session()
 
     def _get(self, path: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        url = f"{self.BASE}{path}"
+        url = path if path.startswith("https://") else f"{self.BASE}{path}"
         try:
             res = self._session.get(url, params=dict(params), headers={"Authorization": f"KakaoAK {self.rest_api_key}"}, timeout=self.timeout)
         except Exception as exc:  # noqa: BLE001
@@ -149,6 +151,37 @@ class KakaoLocalClient:
             if len(hits) < 15 or not new:
                 break
         return [h for h in found.values() if "방탈출" in h["category"] or "방탈출" in str(h["name"]) or "이스케이프" in str(h["name"])]
+
+    def search_web(self, query: str, size: int = 15) -> list[str]:
+        """다음 웹문서 검색 결과의 주소들. https://developers.kakao.com/docs/ko/daum-search/dev-guide"""
+        data = self._get("https://dapi.kakao.com/v2/search/web", {"query": query, "size": size})
+        return [str(d.get("url") or "") for d in data.get("documents") or []]
+
+    def find_rest(self, region: str, areas: list[str]) -> list[dict[str, Any]]:
+        """그 지역의 방탈출 매장 가운데 ``areas``(이미 정한 세부 지역) 어디에도 속하지 않는 곳."""
+        wide = region_tools.wide_places(region)
+        queries = [region_tools.map_query(region, a) for a in areas]
+
+        def ask(place: str) -> list[dict[str, Any]] | None:
+            try:
+                return self.find_escape_rooms(place)
+            except KakaoApiError as exc:
+                print(f"[kakao] '{place}' 검색 실패: {str(exc)[:40]}")
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            answers = list(pool.map(ask, [*wide, *queries]))
+        if any(a is None for a in answers):   # 일부만 찾으면 다른 세부 지역의 매장이 섞일 수 있다
+            raise KakaoApiError("일부 검색이 실패했습니다.")
+        taken: set[str] = set()
+        for hits in answers[len(wide):]:   # 세부 지역 이름으로 찾은 매장 중 한가운데에서 3km 안은 그 세부 지역의 매장으로 본다
+            if hits:
+                lat, lng = (sorted(h[k] for h in hits)[len(hits) // 2] for k in ("lat", "lng"))
+                taken |= {h["id"] for h in hits if haversine_km(lat, lng, h["lat"], h["lng"]) <= 3}
+        rest = {h["id"]: h for hits in answers[: len(wide)] for h in hits}
+        address = lambda h: h.get("address_name") or h.get("address")  # noqa: E731
+        out = [h for h in rest.values() if h["id"] not in taken and region_tools.in_region(address(h), region) and not any(region_tools.in_area(address(h), a) for a in areas)]
+        return sorted(out, key=lambda h: str(address(h)))
 
     def geocode_store(self, store: Mapping[str, Any]) -> dict[str, Any] | None:
         """매장의 카카오 장소 ID → 주소 → 이름 순서로 좌표를 찾는다."""

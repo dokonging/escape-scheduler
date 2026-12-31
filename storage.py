@@ -229,8 +229,12 @@ class BaseStorage:
         """{매장 id: 세부 지역} 전체를 저장한다."""
         raise NotImplementedError
 
-    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:  # pragma: no cover
+    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
         """매장 이름·주소·예약 페이지를 고친다."""
+        self.save_stores_info({store_id: info})
+
+    def save_stores_info(self, infos: Mapping[str, Mapping[str, Any]]) -> None:  # pragma: no cover
+        """여러 매장의 정보를 한 번에 고친다. 주지 않은 항목은 그대로 둔다."""
         raise NotImplementedError
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:  # pragma: no cover
@@ -241,13 +245,19 @@ class BaseStorage:
         """분류표와, 그에 따라 옮겨지는 매장들의 {"region","area"} 를 한 번에 저장한다."""
         raise NotImplementedError
 
-    def add_store(self, store: Mapping[str, Any]) -> None:  # pragma: no cover
-        """테마가 아직 없는 매장도 목록에 등록한다."""
+    def add_stores(self, stores: list[Mapping[str, Any]]) -> None:  # pragma: no cover
+        """테마가 아직 없는 매장도 목록에 등록한다. 여러 곳을 한 번에 저장한다."""
         raise NotImplementedError
 
-    def remove_store(self, store_id: str) -> None:  # pragma: no cover
+    def add_store(self, store: Mapping[str, Any]) -> None:
+        self.add_stores([store])
+
+    def remove_stores(self, store_ids: list[str]) -> None:  # pragma: no cover
         """운영진이 등록한 매장을 목록에서 뺀다. 테마가 있으면 거절한다."""
         raise NotImplementedError
+
+    def remove_store(self, store_id: str) -> None:
+        self.remove_stores([store_id])
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:  # pragma: no cover
         """예약 페이지에서 처음 읽은 테마를 목록에 남긴다. 이미 있는 테마는 건드리지 않는다. 남긴 개수를 돌려준다."""
@@ -340,9 +350,9 @@ class LocalStorage(BaseStorage):
             self._areas = {**self._areas, **clean_areas(areas)}
             self._write_json(self.areas_path, self._areas)
 
-    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
+    def save_stores_info(self, infos: Mapping[str, Mapping[str, Any]]) -> None:
         with self._lock:
-            self._store_info = {**self._store_info, store_id: {**(self._store_info.get(store_id) or {}), **clean_store_info(info)}}
+            self._store_info = {**self._store_info, **{k: {**(self._store_info.get(k) or {}), **clean_store_info(v)} for k, v in infos.items()}}
             self._write_json(self.store_info_path, self._store_info)
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:
@@ -357,18 +367,17 @@ class LocalStorage(BaseStorage):
             for k, v in stores.items():
                 self.save_store_info(k, {"region": v["region"]})
 
-    def add_store(self, store: Mapping[str, Any]) -> None:
+    def add_stores(self, stores: list[Mapping[str, Any]]) -> None:
         with self._lock:
-            stores = self._dataset.setdefault("stores", [])
-            if not any(s.get("id") == store["id"] for s in stores):
-                stores.append(copy.deepcopy(dict(store)))
-                self._write_json(self.themes_path, self._dataset)
+            known = {s.get("id") for s in self._dataset.setdefault("stores", [])}
+            self._dataset["stores"] += [copy.deepcopy(dict(s)) for s in stores if s["id"] not in known]
+            self._write_json(self.themes_path, self._dataset)
 
-    def remove_store(self, store_id: str) -> None:
-        if any(t.get("store_id") == store_id for t in self.dataset()["themes"]):
+    def remove_stores(self, store_ids: list[str]) -> None:
+        if any(t.get("store_id") in store_ids for t in self.dataset()["themes"]):
             raise StorageError("테마가 있는 매장은 삭제할 수 없습니다. 테마를 숨겨 주세요.")
         with self._lock:
-            self._dataset["stores"] = [x for x in self._dataset.get("stores") or [] if x.get("id") != store_id]
+            self._dataset["stores"] = [x for x in self._dataset.get("stores") or [] if x.get("id") not in store_ids]
             self._write_json(self.themes_path, self._dataset)
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
@@ -626,8 +635,8 @@ class SupabaseStorage(BaseStorage):
     def save_areas(self, areas: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(areas={**p["areas"], **clean_areas(areas)}))
 
-    def save_store_info(self, store_id: str, info: Mapping[str, Any]) -> None:
-        self._save_settings(lambda p: p.update(stores={**p["stores"], store_id: {**(p["stores"].get(store_id) or {}), **clean_store_info(info)}}))
+    def save_stores_info(self, infos: Mapping[str, Mapping[str, Any]]) -> None:
+        self._save_settings(lambda p: p.update(stores={**p["stores"], **{k: {**(p["stores"].get(k) or {}), **clean_store_info(v)} for k, v in infos.items()}}))
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(regions=clean_regions(regions)))
@@ -640,13 +649,13 @@ class SupabaseStorage(BaseStorage):
 
         self._save_settings(change)
 
-    def add_store(self, store: Mapping[str, Any]) -> None:
-        self._save_settings(lambda p: p.update(added={store["id"]: dict(store), **p["added"]}))
+    def add_stores(self, stores: list[Mapping[str, Any]]) -> None:
+        self._save_settings(lambda p: p.update(added={**{s["id"]: dict(s) for s in stores}, **p["added"]}))
 
-    def remove_store(self, store_id: str) -> None:
-        if any(t.get("store_id") == store_id for t in self.dataset()["themes"]):
+    def remove_stores(self, store_ids: list[str]) -> None:
+        if any(t.get("store_id") in store_ids for t in self.dataset()["themes"]):
             raise StorageError("테마가 있는 매장은 삭제할 수 없습니다. 테마를 숨겨 주세요.")
-        self._save_settings(lambda p: p.update({k: {i: v for i, v in p[k].items() if i != store_id} for k in ("added", "stores", "areas")}))
+        self._save_settings(lambda p: p.update({k: {i: v for i, v in p[k].items() if i not in store_ids} for k in ("added", "stores", "areas")}))
 
     def record_themes(self, themes: list[Mapping[str, Any]]) -> int:
         if not self.can_review or self.fallback_reason:   # 목록에 쓰려면 service key 가 필요하다

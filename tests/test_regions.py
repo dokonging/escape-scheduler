@@ -41,3 +41,12 @@ def test_city_is_found_under_a_wider_class():
 
 def test_empty_cells_are_blank():
     assert regions.clean(float("nan")) == regions.clean(None) == "" and regions.clean("  부산  서면 ") == "부산 서면"
+
+
+def test_wide_search_covers_every_district():
+    seoul = regions.wide_places("서울")
+    assert seoul[0] == "서울" and len(seoul) == 26 and "서울 강서구" in seoul
+    assert {"대구", "부산 해운대구", "경남 창원"} <= set(regions.wide_places("경상")) and regions.wide_places("우리동네") == ["우리동네"]
+    assert regions.in_region("서울 강서구 1", "서울") and not regions.in_region("경기 부천시 1", "서울") and regions.in_region("부산 중구", "경상")
+    assert regions.in_area("서울 강남구 역삼동", "강남") and regions.in_area("대구 동구 신암동", "대구 동구")
+    assert not regions.in_area("서울 마포구 서교동", "홍대") and not regions.in_area("부산 동구 초량동", "대구 동구")

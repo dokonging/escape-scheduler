@@ -206,13 +206,3 @@ def extract_themes(page_text: str, key: str, model: str | None = None) -> list[d
                 }
             )
     return out[:40]
-
-
-def find_store_url(name: str, key: str, model: str | None = None) -> str | None:
-    """매장 이름으로 공식 홈페이지 주소를 찾는다(Google 검색 연동)."""
-    prompt = (
-        f"한국 방탈출 매장 '{name[:60]}'의 공식 홈페이지 또는 공식 예약 페이지 주소를 검색해서 URL 하나만 답해라. "
-        "블로그, 네이버 지도, 인스타그램, 방탈출 정보 모음 사이트는 제외한다. 확실하지 않으면 NONE 이라고만 답해라."
-    )
-    m = re.search(r"https?://[^\s)\]>\"'`]+", _call({"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}, key, model))
-    return m.group().rstrip(".,") if m else None

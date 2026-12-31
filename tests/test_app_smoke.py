@@ -711,3 +711,114 @@ def test_link_only_submission_can_be_registered(data_dir: Path, monkeypatch: pyt
     store = next(x for x in data["stores"] if x["name"] == "새방탈출 부산")
     assert store["sync"] == {"kind": "eve", "base": "https://new.example", "branch": "4"} and any(t["store_id"] == store["id"] for t in data["themes"])
     assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["status"] == "approved"
+
+
+def test_admin_registers_all_places_at_once_and_can_undo(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    import api_clients
+
+    asked = []
+    hits = [{**HIT, "id": str(i), "name": f"새방탈출 {i}호점"} for i in range(3)] + [{**HIT, "id": "9", "name": "리틀보이"}, {**HIT, "id": "10", "name": "이미 구월에 있음"}]
+    store = storage.LocalStorage(data_dir)
+    store.save_regions({"인천": ["부평", "구월"]})
+    store.add_store({"id": "store_x", "name": "구월점", "region": "인천", "area": "구월", "kakao_id": "10"})
+    monkeypatch.setattr(api_clients.KakaoLocalClient, "find_rest", lambda self, region, areas: asked.append((region, areas)) or [dict(h) for h in hits])
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.secrets["ADMIN_PASSWORD"], at.secrets["KAKAO_REST_API_KEY"] = "testpw", "k"
+    admin(run(at))
+    at.segmented_control(key="area_part").set_value("🔎 찾기")
+    run(at)
+    at.selectbox(key="area_region").set_value("인천")
+    at.session_state["place_area_인천"] = "기타"
+    run(at)
+    at.button(key="place_find").click()
+    run(at)
+    assert asked == [("인천", ["부평", "구월"])] and not has_button(at, "place_add_10")
+    assert "3곳 모두 등록" in at.button(key="place_add_all").label      # 이름이 같은 리틀보이는 뺀다
+    at.button(key="place_add_all").click()
+    run(at)
+    added = lambda: [x for x in storage.LocalStorage(data_dir).dataset()["stores"] if str(x["name"]).startswith("새방탈출")]  # noqa: E731
+    assert len(added()) == 3 and all(x["region"] == "인천" and x["area"] is None and x["address"] is None for x in added())
+    assert not has_button(at, "place_add_all")
+    at.button(key="place_undo").click()
+    run(at)
+    assert added() == [] and has_button(at, "place_add_all")
+
+
+def admin_catalog(**secrets) -> AppTest:
+    at = AppTest.from_file(APP, default_timeout=60)
+    for name, value in {"ADMIN_PASSWORD": "testpw", **secrets}.items():
+        at.secrets[name] = value
+    return admin(run(at)) or at
+
+
+def test_admin_filters_catalog_by_sub_area(data_dir: Path):
+    storage.LocalStorage(data_dir).add_store({"id": "store_z", "name": "어딘가", "region": "대구"})
+    at = admin_catalog()
+    at.session_state["catalog_region"] = "대구"
+    run(at)
+    shown = lambda: {b.key for b in at.button if b.key and b.key.startswith("cat_")}  # noqa: E731
+    assert len(shown()) == 5
+    at.session_state["catalog_area_대구"] = "동구"
+    run(at)
+    assert shown() == {"cat_plus_escape"}
+    at.session_state["catalog_area_대구"] = ""
+    run(at)
+    assert shown() == {"cat_store_z"}
+
+
+def test_admin_finds_sites_in_bulk(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):
+    import sites
+
+    st_ = storage.LocalStorage(data_dir)
+    st_.add_stores([{"id": f"store_{i}", "name": n, "region": "서울", "area": "홍대"} for i, n in enumerate(["자동점", "일반점", "없는점"])])
+    sync = {"kind": "eve", "base": "https://auto.example", "branch": "1"}
+    answers = {"자동점": {"url": "https://auto.example/reservation?branch=1", "title": "자동", "sync": sync, "sure": True}, "일반점": {"url": "https://plain.example/", "title": "일반", "sync": None, "sure": False}}
+    monkeypatch.setattr(sites, "find", lambda store, search, known=None, get=None: answers.get(store["name"]))
+    at = admin_catalog(KAKAO_REST_API_KEY="k")
+    at.button(key="site_find_all").click()
+    run(at)
+    assert "1곳" in at.button(key="site_save_all").label and any("못 찾은 매장 1곳: 없는점" in c.value for c in at.caption)   # 확실한 곳만 미리 고른다
+    tables["site_table"] = set_row("일반점", 저장=True)
+    run(at)
+    at.button(key="site_save_all").click()
+    run(at)
+    tables.clear()
+    data = storage.LocalStorage(data_dir).dataset()
+    by_id = {x["id"]: x for x in data["stores"]}
+    assert by_id["store_0"]["sync"] == sync and by_id["store_1"]["booking_url"] == "https://plain.example/" and not by_id["store_2"].get("booking_url")
+    assert any(t["store_id"] == "store_0" for t in data["themes"]) and not any(t["store_id"] == "store_1" for t in data["themes"])
+
+
+def test_admin_adds_themes_from_site_text_and_table(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):
+    from ai import read_site
+
+    st_ = storage.LocalStorage(data_dir)
+    st_.add_stores([{"id": "store_a", "name": "사이트점", "region": "서울", "booking_url": "https://plain.example/"}, {"id": "store_n", "name": "네이버점", "region": "서울", "booking_url": "https://booking.naver.com/booking/12/bizes/3"}])
+    row = {"name": "유령의 집", "duration_min": 60, "genre": "공포", "min_players": 2, "max_players": 4, "price": 25000, "times": ["10:30"]}
+    monkeypatch.setattr(read_site, "read", lambda url, key, model=None: [dict(row), {**row, "name": "시각 없음", "times": []}])
+    monkeypatch.setattr(read_site, "read_text", lambda text, key, model=None: [{**row, "times": ["12:00"], "genre": None}])
+    at = admin_catalog(GEMINI_API_KEY="k")
+    at.button(key="cat_store_a").click()
+    run(at)
+    at.button(key="add_site_store_a").click()
+    run(at)
+    assert any("테마 2개를 읽었습니다" in x.value and "찾지 못한 테마가 1개" in x.value for x in at.success)
+    assert not any(t["store_id"] == "store_a" for t in storage.LocalStorage(data_dir).dataset()["themes"])   # 확인 전에는 저장하지 않는다
+    next(t for t in at.text_area if t.key.startswith("add_text_store_a")).set_value("유령의 집 12:00 60분")
+    run(at)
+    at.button(key="add_text_read_store_a").click()
+    run(at)
+    at.button(key="add_save_store_a").click()
+    run(at)
+    assert any("시각 없음" in w.value for w in at.warning)
+    tables["add_table"] = lambda rows: [r for r in rows if r["테마"] != "시각 없음"] + [{"테마": "직접 적은 테마", "소요(분)": 70.0, "시작 시각": "오후 2시"}]
+    at.button(key="add_save_store_a").click()
+    run(at)
+    tables.clear()
+    saved = {t["name"]: t for t in storage.LocalStorage(data_dir).dataset()["themes"] if t["store_id"] == "store_a"}
+    assert set(saved) == {"유령의 집", "직접 적은 테마"} and saved["유령의 집"]["time_slots"] == ["10:30", "12:00"]
+    assert saved["유령의 집"]["price_per_person"] == 25000 and saved["직접 적은 테마"]["time_slots"] == ["14:00"] and saved["직접 적은 테마"]["price_unknown"]
+
+    at.button(key="cat_store_n").click()   # 네이버는 링크만 저장하고 캡처·글로 채운다
+    run(at)
+    assert any("네이버는 약관에서" in i.value for i in at.info) and not has_button(at, "add_site_store_n")
