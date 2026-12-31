@@ -266,7 +266,7 @@ def test_question_has_no_card_and_answer_is_read_together(monkeypatch):
     monkeypatch.setattr(client, "generate_json", fake)
     at = ask(fresh(GEMINI_API_KEY=KEY), "오후쯤 적당히", confirm=False)
     assert at.session_state["draft"] is None and not has_button(at, "ai_confirm")
-    assert "몇 시부터요?" in said(at) and "후기 추천" in said(at)
+    assert "몇 시부터요?" in said(at) and pr.CANNOT in said(at)
     assert all("es-msg" in m.value for m in at.markdown if "![x](" in m.value)   # 말풍선 안에서는 글자 그대로 보인다
     ask(at, "21일 2시부터", confirm=False)
     assert "오후쯤 적당히" in prompts[1] and "21일 2시부터" in prompts[1]
@@ -337,3 +337,32 @@ def test_busy_time_is_checked():
 def test_busy_time_without_ai(text, window):
     d, _ = pr.parse_request(text, {**ctx(), "trip": [{"date": D1, "start": None, "end": None}]})
     assert d["days"] == {D1: {"busy": [window]}} and pr.MEAL_NOTE not in d["unsupported"]
+
+
+# --------------------------------------------------------------------------- 일정 짜기 밖의 요청
+@pytest.mark.parametrize("text", ["대구에 무서운 테마 추천해 줘", "홍대 방탈출 매장 추천 좀", "접견 후기 알려줘", "인기 있는 테마 뭐야", "내일 날씨 어때", "접견 예약해줘"])
+def test_off_topic_is_recognized_without_ai(text):
+    assert pr.off_topic(text)
+
+
+@pytest.mark.parametrize("text", ["이동수단 추천해 줘", "추천 플랜 2개로 해 줘", "1월 21일 대구에서 접견 하고 싶어", "12시부터 1시까지 점심", "예약 페이지에서 접견 봤어, 1시부터"])
+def test_schedule_requests_are_not_refused(text):
+    assert pr.off_topic(text) == []
+
+
+def test_only_off_topic_gets_the_fixed_answer(monkeypatch):
+    replies = [{"unsupported_requests": ["테마 추천"]}, {"trip_dates": [D1], "unsupported_requests": ["카페 추천"]}]
+    prompts = []
+    monkeypatch.setattr(client, "generate_json", lambda p, *a, **k: prompts.append(p) or replies.pop(0))
+    at = ask(fresh(GEMINI_API_KEY=KEY), "재밌는 테마 추천해 줘", confirm=False)
+    assert at.session_state["chat"][-1]["text"] == pr.OUT_OF_SCOPE and not has_button(at, "ai_confirm")
+    ask(at, "21일에 갈 건데 카페도 추천해 줘", confirm=False)
+    last = at.session_state["chat"][-1]["text"]
+    assert "재밌는 테마" not in prompts[1] and f"카페 추천: {pr.CANNOT}" in last and pr.MEAL_NOTE not in last and has_button(at, "ai_confirm")
+
+
+def test_greeting_says_what_it_can_do():
+    at = fresh()
+    assert any("시간표를 짜 드리는 AI 비서예요" in m.value and "처리할 수 없어요" in m.value for m in at.markdown)
+    ask(at, "매장 추천해 줘", confirm=False)   # AI 가 꺼져 있어도 같은 문구로 답한다
+    assert at.session_state["chat"][-1]["text"] == pr.OUT_OF_SCOPE

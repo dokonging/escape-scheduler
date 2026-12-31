@@ -132,7 +132,7 @@ SEVEN = "1월 21일부터 1박 2일. 대구에서 루나빌리지, 접견, 만�
 # --------------------------------------------------------------------------- 대화 화면
 def test_first_screen_is_only_a_conversation():
     at = run(AppTest.from_file(APP, default_timeout=60))
-    assert len(bubbles(at)) == 1 and bubbles(at)[0][0] == "bot" and "말씀해 주세요" in bubbles(at)[0][1]
+    assert len(bubbles(at)) == 1 and bubbles(at)[0][0] == "bot" and "말씀해 주시면" in bubbles(at)[0][1]
     assert any(b.label == "✨ 이대로 일정 짜기" for b in at.button)
     assert not at.tabs and not at.radio and not any("매장" in b.label or "예시" in b.label for b in at.button)
     assert not any("검토 대기" in m.value for m in at.markdown)   # 데이터 현황은 운영진만 본다

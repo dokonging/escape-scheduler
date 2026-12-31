@@ -42,8 +42,8 @@ def toolbox(calc=lambda: {"status": "계산 완료"}, **kw):
 
 
 # --------------------------------------------------------------------------- 도구
-def test_only_four_tools_exist():
-    assert [t["name"] for t in agent.TOOLS] == ["search_themes", "change_conditions", "calculate_schedule", "validate_schedule"]
+def test_only_listed_tools_exist():
+    assert [t["name"] for t in agent.TOOLS] == ["search_themes", "change_conditions", "calculate_schedule", "validate_schedule", "decline_request"]
     assert "error" in toolbox().execute("delete_everything", {})
 
 
@@ -341,3 +341,24 @@ def test_interrupted_job_stops_after_one_retry():
     at.session_state["job"] = {"kind": "message", "text": "x", "tries": 2}
     run(at)
     assert at.session_state["job"] is None and "다시 보내 주세요" in at.session_state["chat"][-1]["text"]
+
+
+def test_out_of_scope_request_gets_the_fixed_answer(monkeypatch):
+    from ai import parse_request as pr
+
+    def ai(prompt, system, tools, execute, key, model=None, allow=None):
+        if "무서운 테마 추천" in prompt.rsplit("<요청>", 1)[1]:
+            execute("search_themes", {"query": "스릴러"})
+            execute("decline_request", {})
+            return "만찬이 무섭고 재미있어요!"
+        execute("change_conditions", {"players": 4})
+        execute("decline_request", {})
+        return "인원을 4명으로 바꿀게요. 아래 카드에서 확인해 주세요."
+
+    at = planned(*THEMES)
+    monkeypatch.setattr(client, "run_tools", ai)
+    send(at, "무서운 테마 추천해 줘")
+    assert at.session_state["chat"][-1]["text"] == pr.OUT_OF_SCOPE and at.session_state["draft"] is None   # AI 가 지어낸 추천은 보이지 않는다
+    send(at, "4명으로 바꾸고 후기도 알려 줘")
+    last = at.session_state["chat"][-1]["text"]
+    assert "4명으로 바꿀게요" in last and pr.CANNOT in last and "👥 4명" in card(at)["changed"]

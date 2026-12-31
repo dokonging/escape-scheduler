@@ -1286,7 +1286,14 @@ def read_request(text: str) -> str:
     if ai_request.has_changes(draft):
         ss.draft = draft
         lines.append("이렇게 이해했어요. 아래 조건을 확인해 주세요. 다르면 눌러서 바꾸거나 다시 말씀해 주세요.")
-    lines += [f"❓ {x}" for x in draft["questions"]] + [f"⚠️ {x}" for x in draft["rejected"]] + [f"🚫 {x}" for x in draft["unsupported"]]
+    refused = ai_request.refusal(draft)
+    questions = draft["questions"]
+    if ai_request.OUT_OF_SCOPE in refused:   # 안내 문구가 이미 날짜를 묻고, 이 글은 다음 요청과 함께 읽을 필요가 없다
+        questions = [q for q in questions if q != ai_request.ASK_DATE]
+        if not questions:
+            ss.pending_texts = ss.pending_texts[:-1]
+    lines += [f"❓ {x}" for x in questions] + [f"⚠️ {x}" for x in draft["rejected"]]
+    lines = [*refused, *lines] if ai_request.OUT_OF_SCOPE in refused else [*lines, *refused]
     if not lines:
         lines.append("요청에서 날짜나 테마를 찾지 못했습니다. 예시처럼 적거나 '직접 고르기'를 눌러 주세요.")
     return "\n".join(lines)
@@ -1313,7 +1320,11 @@ def send_message(text: str) -> None:
     say("assistant", read_request(text))
 
 
-GREETING = "안녕하세요! 언제, 몇 시부터 몇 시 사이에, 어떤 방탈출을 하고 싶은지 편하게 말씀해 주세요."
+GREETING = (
+    "안녕하세요! 방탈출 연방 시간표를 짜 드리는 AI 비서예요.\n"
+    "날짜와 시간, 하고 싶은 테마명을 말씀해 주시면 이동시간까지 맞춰 시간표를 짜 드릴게요.\n"
+    "테마나 매장 추천처럼 일정 짜기 외의 요청은 처리할 수 없어요."
+)
 EXAMPLES = "예: 1월 21일부터 1박 2일, 첫날은 오후 1시부터 밤 10시까지. 대구에서 접견이랑 잉카 하고 싶어. 택시로 다닐래."
 
 
