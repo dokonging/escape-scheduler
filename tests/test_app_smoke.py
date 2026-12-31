@@ -135,7 +135,7 @@ def test_first_screen_is_only_a_conversation():
     assert len(bubbles(at)) == 1 and bubbles(at)[0][0] == "bot" and "말씀해 주시면" in bubbles(at)[0][1]
     assert any(b.label == "✨ 이대로 일정 짜기" for b in at.button)
     assert not at.tabs and not at.radio and not any("매장" in b.label or "예시" in b.label for b in at.button)
-    assert not any("검토 대기" in m.value for m in at.markdown)   # 데이터 현황은 운영진만 본다
+    assert not any("검토 대기" in m.value for m in at.markdown)   # 데이터 현황은 관리자만 본다
 
 
 def test_first_request_card_then_plan():
@@ -351,7 +351,7 @@ def test_mentioned_area_loads_its_stores(monkeypatch: pytest.MonkeyPatch):
     assert areas == {"홍대"} and asked and any("홍대유령" in x for x in card(at)["changed"])
 
 
-# --------------------------------------------------------------------------- 매장 등록과 운영진
+# --------------------------------------------------------------------------- 매장 등록과 관리자
 @pytest.fixture
 def tables(monkeypatch: pytest.MonkeyPatch) -> dict:
     """표 편집 흉내: tables["표 key 앞부분"] = 줄 목록을 받아 고친 목록을 돌려주는 함수"""
@@ -377,7 +377,7 @@ def set_row(name: str, **values):
 def admin(at: AppTest, password: str = "testpw") -> AppTest:
     at.button(key="open_admin").click()
     run(at)
-    next(t for t in at.text_input if t.label == "운영진 비밀번호").input(password)
+    next(t for t in at.text_input if t.label == "관리자 비밀번호").input(password)
     at.button(key="admin_login").click()
     return run(at)
 
@@ -410,7 +410,7 @@ def test_name_only_without_ai_goes_to_admin(data_dir: Path):
     at.text_input(key="store_query").set_value("없는 방탈출")
     next(b for b in at.button if "찾아서 추가" in b.label).click()
     run(at)
-    assert any("운영진에게 전달" in w.value for w in at.warning)
+    assert any("관리자에게 전달" in w.value for w in at.warning)
     assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["payload"]["name"] == "없는 방탈출"
 
 
@@ -475,7 +475,7 @@ def test_admin_korean_password_and_placeholder_lock():
     run(at)
     at.button(key="open_admin").click()
     run(at)
-    assert not any(t.label == "운영진 비밀번호" for t in at.text_input)
+    assert not any(t.label == "관리자 비밀번호" for t in at.text_input)
     at = AppTest.from_file(APP, default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "testpw"
     admin(run(at), "틀린비밀번호")
@@ -598,7 +598,7 @@ def test_photo_rows_fill_the_form_for_review():
     assert at.session_state["manual"]["plus_escape"]["luna_village"]["times"] == {"*": ["11:00"]}
 
 
-# --------------------------------------------------------------------------- 운영진 목록
+# --------------------------------------------------------------------------- 관리자 목록
 def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatch: pytest.MonkeyPatch, tables: dict):
     def fake(sync, target, today, get=None):
         day = fake_eve(sync, target, today)
@@ -632,7 +632,7 @@ def test_loaded_themes_are_listed_and_filled_by_admin(data_dir: Path, monkeypatc
     assert (t["price_per_person"], t["price_table"], t["price_unknown"]) == (26000, {"3": 69000}, False)
     assert t["open_rule"] == {"days_before": 7, "time": "00:00"} and not t["open_rule_unknown"] and t["checked_at"]
 
-    at.button(key="back_main").click()   # 다시 읽어도 운영진이 넣은 값이 남고 비용이 나온다
+    at.button(key="back_main").click()   # 다시 읽어도 관리자가 넣은 값이 남고 비용이 나온다
     run(at)
     at.button(key="run_btn").click()
     run(at)
@@ -1029,3 +1029,37 @@ def test_admin_adds_themes_from_site_text_and_table(data_dir: Path, tables: dict
     at.button(key="cat_store_n").click()   # 네이버는 링크만 저장하고 캡처·글로 채운다
     run(at)
     assert any("네이버는 약관에서" in i.value for i in at.info) and not has_button(at, "add_site_store_n")
+
+
+# --------------------------------------------------------------------------- AI 평가
+def test_admin_runs_the_evaluation(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    import time as clock
+
+    from ai import client, evaluate
+
+    data = evaluate.load()
+    monkeypatch.setattr(evaluate, "load", lambda path=None: {**data, "cases": [c for c in data["cases"] if c["id"] in (1, 2, 28)]})
+    monkeypatch.setattr(clock, "sleep", lambda s: None)
+    answers = {"잉카": {"trip_dates": ["2027-01-21", "2027-01-22"], "selected_theme_ids": ["t01", "t05"]}, "루나빌리지": {"trip_dates": ["2027-01-09"], "selected_theme_ids": ["t07"]}}
+    monkeypatch.setattr(client, "generate_json", lambda prompt, *a, **k: next(v for word, v in answers.items() if word in prompt.split("<요청>")[1]))
+    monkeypatch.setattr(client, "run_tools", lambda prompt, system, tools, execute, *a, **k: execute("change_conditions", {"style": "relaxed"}) and "여유롭게 바꿀게요.")
+    at = admin_catalog(GEMINI_API_KEY="fake")
+    at.text_input(key="eval_memo").set_value("고치기 전")
+    at.button(key="eval_start").click()
+    run(at)
+    saved = storage.LocalStorage(data_dir).evals()
+    assert len(saved) == 1 and saved[0]["memo"] == "고치기 전" and saved[0]["report"]["all"] == {"right": 2, "total": 3}   # 2번은 인원을 빠뜨렸다
+    assert "fake" not in json.dumps(saved) and any("틀린 문장 1개" in e.label for e in at.expander)
+
+
+def test_evaluation_stops_when_quota_is_used_up(data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    from ai import client
+
+    def full(*a, **k):
+        raise client.AIError("quota", "다 썼습니다")
+
+    monkeypatch.setattr(client, "generate_json", full)
+    at = admin_catalog(GEMINI_API_KEY="fake")
+    at.button(key="eval_start").click()
+    run(at)
+    assert any("무료 사용량이 차서 멈췄습니다" in w.value for w in at.warning) and storage.LocalStorage(data_dir).evals() == []

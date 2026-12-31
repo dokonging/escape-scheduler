@@ -30,6 +30,28 @@ class AIError(RuntimeError):
         self.kind = kind
 
 
+_meter = threading.local()
+
+
+@contextmanager
+def meter() -> Iterator[dict[str, int]]:
+    """이 안에서 AI 를 몇 번 부르고 토큰을 얼마나 썼는지 센다(평가할 때 쓴다)."""
+    before, _meter.used = getattr(_meter, "used", None), {"calls": 0, "input": 0, "output": 0}
+    try:
+        yield _meter.used
+    finally:
+        _meter.used = before
+
+
+def _count(res: Any) -> Any:
+    used, info = getattr(_meter, "used", None), getattr(res, "usage_metadata", None)
+    if used is not None:
+        used["calls"] += 1
+        used["input"] += getattr(info, "prompt_token_count", None) or 0
+        used["output"] += (getattr(info, "candidates_token_count", None) or 0) + (getattr(info, "thoughts_token_count", None) or 0)
+    return res
+
+
 @contextmanager
 def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
     """Gemini 연결을 열고, 안에서 난 오류를 이유가 담긴 AIError 로 바꾼다."""
@@ -52,7 +74,7 @@ def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
         if exc.code == 429:
             raise AIError("quota", "AI 무료 사용량을 모두 썼습니다. 잠시 뒤 다시 시도해 주세요.") from None
         if exc.code in (400, 401, 403, 404):
-            raise AIError("auth", "AI 설정에 문제가 있습니다. 운영진이 키와 모델 이름을 확인해야 합니다.") from None
+            raise AIError("auth", "AI 설정에 문제가 있습니다. 관리자가 키와 모델 이름을 확인해야 합니다.") from None
         raise AIError("server", "AI 서버가 응답하지 않습니다.") from None
     except httpx.TimeoutException:
         raise AIError("timeout", "AI 응답이 너무 늦어 멈췄습니다.") from None
@@ -67,7 +89,7 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
     with _session(key, PHOTO_TIMEOUT_S if long else TIMEOUT_S) as client:
         from google.genai import types
 
-        text = client.models.generate_content(
+        text = _count(client.models.generate_content(
             model=model or DEFAULT_MODEL,
             contents=[types.Part.from_bytes(data=image, mime_type="image/jpeg"), prompt] if image else prompt,
             config=types.GenerateContentConfig(
@@ -76,7 +98,7 @@ def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, mo
                 response_json_schema=schema,
                 max_output_tokens=PHOTO_TOKENS if long else MAX_OUTPUT_TOKENS,
             ),
-        ).text
+        )).text
     try:
         data = json.loads(text or "")
     except ValueError:
@@ -110,7 +132,7 @@ def run_tools(
             if not allow():
                 raise AIError("limit", "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다.")
             finish = step == MAX_STEPS - 1 or used >= MAX_TOOL_CALLS   # 마지막에는 도구 없이 답만 하게 한다
-            res = client.models.generate_content(
+            res = _count(client.models.generate_content(
                 model=model or DEFAULT_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(
@@ -119,7 +141,7 @@ def run_tools(
                     tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE" if finish else "AUTO")),
                     max_output_tokens=MAX_OUTPUT_TOKENS,
                 ),
-            )
+            ))
             calls = res.function_calls or []
             if not calls or finish:
                 return "" if calls else (res.text or "").strip()

@@ -3,15 +3,15 @@
 -- Supabase 대시보드 → SQL Editor 에 통째로 붙여넣고 Run 하면 됩니다.
 --
 -- 테이블 3개
---   1) themes       : 운영진이 승인한 정식 테마 DB (status = 'approved')
+--   1) themes       : 관리자가 승인한 정식 테마 DB (status = 'approved')
 --   2) submissions  : 유저 제보 큐 (pending → approved / rejected)
 --   3) travel_cache : 카카오 등 이동시간 API 결과 캐싱(무료 할당량 방어)
 --
 -- 권한(RLS) 설계
 --   - anon key(앱)   : themes 읽기 / submissions 등록(pending)·읽기 / travel_cache 읽기·쓰기
---   - service_role   : RLS를 우회해 themes 쓰기·submissions 상태 변경 (운영진 승인)
+--   - service_role   : RLS를 우회해 themes 쓰기·submissions 상태 변경 (관리자 승인)
 --   → 앱 secrets 의 SUPABASE_KEY(anon)는 공개돼도 되는 키,
---     SUPABASE_SERVICE_KEY(service_role)는 운영진 승인 전용으로 절대 공개 금지!
+--     SUPABASE_SERVICE_KEY(service_role)는 관리자 승인 전용으로 절대 공개 금지!
 --   (Streamlit Community Cloud 의 Secrets 에만 넣으세요.)
 -- =============================================================================
 

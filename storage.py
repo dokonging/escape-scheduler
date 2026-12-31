@@ -4,7 +4,7 @@
 - 없으면(또는 연결 실패) → **로컬 JSON 모드** (``data/themes.json``, ``data/submissions.json``)
   · 쓰기가 막힌 환경(재배포 시 초기화되는 Streamlit Cloud 등)에서도 앱이 100% 동작하도록
     실패 시 메모리 보관으로 자동 폴백한다.
-- 제보는 ``pending`` 상태로 쌓이고, 운영진 승인 시 테마가 정식 DB(``approved``)로 반영된다.
+- 제보는 ``pending`` 상태로 쌓이고, 관리자 승인 시 테마가 정식 DB(``approved``)로 반영된다.
 - 앱에서만 쓰는 "1회성 임시 사용" 테마는 이 계층에 저장하지 않고 ``st.session_state`` 에만 둔다.
 """
 
@@ -155,13 +155,15 @@ def submission_themes(sub: Mapping[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 공통 인터페이스
 # ---------------------------------------------------------------------------
-# 운영진이 정한 매장별 세부 지역은 submissions 표의 정해진 한 줄에 보관한다(새 표를 만들지 않아도 된다).
-# 방문자(anon)는 RLS 때문에 pending 으로만 넣을 수 있으므로, approved 인 이 줄은 운영진만 쓸 수 있다.
+# 관리자가 정한 매장별 세부 지역은 submissions 표의 정해진 한 줄에 보관한다(새 표를 만들지 않아도 된다).
+# 방문자(anon)는 RLS 때문에 pending 으로만 넣을 수 있으므로, approved 인 이 줄은 관리자만 쓸 수 있다.
 SETTINGS_ID = "00000000-0000-4000-8000-000000000001"
+EVALS_ID = "00000000-0000-4000-8000-000000000002"   # AI 평가 기록
+MAX_EVALS = 10
 
 
 def with_areas(stores: list[dict[str, Any]], areas: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """매장 목록에 운영진이 정한 세부 지역을 입힌다."""
+    """매장 목록에 관리자가 정한 세부 지역을 입힌다."""
     return [{**s, "area": areas[s["id"]] or None} if s.get("id") in areas else s for s in stores]
 
 
@@ -170,7 +172,7 @@ STORE_FIELDS = ("name", "address", "booking_url", "region", "kakao_id", "kakao_u
 
 
 def with_store_info(stores: list[dict[str, Any]], info: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """운영진이 고친 매장 정보를 입힌다. 주소가 바뀌면 옛 좌표는 버린다."""
+    """관리자가 고친 매장 정보를 입힌다. 주소가 바뀌면 옛 좌표는 버린다."""
     out = []
     for s in stores:
         new = {k: v for k, v in (info.get(s.get("id")) or {}).items() if k in (*STORE_FIELDS, "sync") and v}
@@ -238,11 +240,19 @@ class BaseStorage:
         raise NotImplementedError
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:  # pragma: no cover
-        """운영진이 정한 지역 분류 {지역: [세부 지역]} 전체를 저장한다."""
+        """관리자가 정한 지역 분류 {지역: [세부 지역]} 전체를 저장한다."""
         raise NotImplementedError
 
     def save_layout(self, regions: Mapping[str, Any], stores: Mapping[str, Mapping[str, str]]) -> None:  # pragma: no cover
         """분류표와, 그에 따라 옮겨지는 매장들의 {"region","area"} 를 한 번에 저장한다."""
+        raise NotImplementedError
+
+    def evals(self) -> list[dict[str, Any]]:  # pragma: no cover
+        """AI 평가 기록. 오래된 것부터."""
+        raise NotImplementedError
+
+    def save_eval(self, run: Mapping[str, Any]) -> None:  # pragma: no cover
+        """평가 한 번의 결과를 남긴다. 최근 것만 보관한다."""
         raise NotImplementedError
 
     def add_stores(self, stores: list[Mapping[str, Any]]) -> None:  # pragma: no cover
@@ -253,7 +263,7 @@ class BaseStorage:
         self.add_stores([store])
 
     def remove_stores(self, store_ids: list[str]) -> None:  # pragma: no cover
-        """운영진이 등록한 매장을 목록에서 뺀다. 테마가 있으면 거절한다."""
+        """관리자가 등록한 매장을 목록에서 뺀다. 테마가 있으면 거절한다."""
         raise NotImplementedError
 
     def remove_store(self, store_id: str) -> None:
@@ -310,6 +320,11 @@ class LocalStorage(BaseStorage):
             self._regions = clean_regions(json.loads(self.regions_path.read_text(encoding="utf-8")))
         except (OSError, ValueError, AttributeError, TypeError):
             self._regions = {}
+        self.evals_path = self.data_dir / "evals.json"
+        try:
+            self._evals = list(json.loads(self.evals_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            self._evals = []
         with self._lock:
             self._dataset: dict[str, Any] = json.loads(self.themes_path.read_text(encoding="utf-8"))
             self._submissions: list[dict[str, Any]] = self._load_submissions()
@@ -354,6 +369,14 @@ class LocalStorage(BaseStorage):
         with self._lock:
             self._store_info = {**self._store_info, **{k: {**(self._store_info.get(k) or {}), **clean_store_info(v)} for k, v in infos.items()}}
             self._write_json(self.store_info_path, self._store_info)
+
+    def evals(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._evals)
+
+    def save_eval(self, run: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._evals = [*self._evals, copy.deepcopy(dict(run))][-MAX_EVALS:]
+            self._write_json(self.evals_path, self._evals)
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:
         with self._lock:
@@ -505,7 +528,7 @@ class SupabaseStorage(BaseStorage):
     """Supabase(PostgreSQL) 테이블 ``themes`` · ``submissions`` · ``travel_cache`` 사용.
 
     - 읽기/제보 등록: ``SUPABASE_KEY``(anon key) 로 가능 (schema.sql 의 RLS 정책: approved 읽기, pending 등록)
-    - 운영진 승인(제보 수정 + 테마 쓰기): RLS 때문에 ``SUPABASE_SERVICE_KEY``(service_role) 가 필요.
+    - 관리자 승인(제보 수정 + 테마 쓰기): RLS 때문에 ``SUPABASE_SERVICE_KEY``(service_role) 가 필요.
       service key 없이 시도하면 오류를 잡아 안내 메시지를 담은 ``StorageError`` 를 낸다.
     """
 
@@ -609,7 +632,7 @@ class SupabaseStorage(BaseStorage):
             return copy.deepcopy(data)
 
     def _fetch_settings(self, strict: bool = False) -> dict[str, Any]:
-        """운영진 설정 {"areas": 매장별 세부 지역, "stores": 고친 매장 정보, "added": 등록한 매장, "regions": 지역 분류}. strict 면 실패를 숨기지 않는다(덮어써서 잃지 않게)."""
+        """관리자 설정 {"areas": 매장별 세부 지역, "stores": 고친 매장 정보, "added": 등록한 매장, "regions": 지역 분류}. strict 면 실패를 숨기지 않는다(덮어써서 잃지 않게)."""
         if self.fallback_reason and not strict:   # 이미 연결에 실패했으면 다시 기다리지 않는다
             return {}
         try:
@@ -617,7 +640,7 @@ class SupabaseStorage(BaseStorage):
             rows = getattr(res, "data", None) or []
             return dict(rows[0].get("payload") or {}) if rows else {}
         except Exception as exc:  # noqa: BLE001 - 설정이 없어도 앱은 동작한다
-            print(f"[storage] 운영진 설정 조회 실패: {type(exc).__name__}")
+            print(f"[storage] 관리자 설정 조회 실패: {type(exc).__name__}")
             if strict:
                 raise StorageError("저장된 설정을 읽지 못해 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.") from exc
             return {}
@@ -637,6 +660,21 @@ class SupabaseStorage(BaseStorage):
 
     def save_stores_info(self, infos: Mapping[str, Mapping[str, Any]]) -> None:
         self._save_settings(lambda p: p.update(stores={**p["stores"], **{k: {**(p["stores"].get(k) or {}), **clean_store_info(v)} for k, v in infos.items()}}))
+
+    def evals(self) -> list[dict[str, Any]]:
+        try:
+            res = self._client.table("submissions").select("payload").eq("id", EVALS_ID).eq("status", "approved").limit(1).execute()
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError("평가 기록을 읽지 못했습니다. 잠시 뒤 다시 시도해 주세요.") from exc
+        rows = getattr(res, "data", None) or []
+        return list((rows[0].get("payload") or {}).get("runs") or []) if rows else []
+
+    def save_eval(self, run: Mapping[str, Any]) -> None:
+        row = {"id": EVALS_ID, "status": "approved", "payload": {"type": "evals", "runs": [*self.evals(), dict(run)][-MAX_EVALS:]}, "source_url": "", "reviewed_at": now_iso()}
+        try:
+            self._writer().table("submissions").upsert(row).execute()
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError("평가 기록을 저장하지 못했습니다. SUPABASE_SERVICE_KEY 가 필요합니다.") from exc
 
     def save_regions(self, regions: Mapping[str, Any]) -> None:
         self._save_settings(lambda p: p.update(regions=clean_regions(regions)))
@@ -663,13 +701,13 @@ class SupabaseStorage(BaseStorage):
         known = {t["id"] for t in self.dataset()["themes"]}
         rows = [theme_to_row({**t, "status": "approved"}) for t in themes if t["id"] not in known]
         if rows:
-            # 다른 접속이나 운영진이 먼저 넣었으면 그 값을 그대로 둔다
+            # 다른 접속이나 관리자가 먼저 넣었으면 그 값을 그대로 둔다
             self._writer().table("themes").upsert(rows, on_conflict="id", ignore_duplicates=True).execute()
             self._invalidate_cache()
         return len(rows)
 
     def list_submissions(self, status: str | None = None) -> list[dict[str, Any]]:
-        q = self._client.table("submissions").select("*").neq("id", SETTINGS_ID).order("created_at", desc=True)
+        q = self._client.table("submissions").select("*").neq("id", SETTINGS_ID).neq("id", EVALS_ID).order("created_at", desc=True)
         if status:
             q = q.eq("status", status)
         res = q.execute()
@@ -698,7 +736,7 @@ class SupabaseStorage(BaseStorage):
             self._writer().table("themes").upsert(theme_to_row(t)).execute()
         except Exception as exc:  # noqa: BLE001
             raise StorageError(
-                "정식 DB(themes) 쓰기에 실패했습니다. Supabase RLS 때문에 운영진 승인에는 "
+                "정식 DB(themes) 쓰기에 실패했습니다. Supabase RLS 때문에 관리자 승인에는 "
                 f"SUPABASE_SERVICE_KEY(service_role) secret 이 필요합니다. ({exc})"
             ) from exc
         self._invalidate_cache()
@@ -720,7 +758,7 @@ class SupabaseStorage(BaseStorage):
             self._writer().table("submissions").update(update).eq("id", submission_id).execute()
         except Exception as exc:  # noqa: BLE001
             raise StorageError(
-                "제보 상태 변경에 실패했습니다. 운영진 승인에는 SUPABASE_SERVICE_KEY(service_role) secret 이 필요합니다. "
+                "제보 상태 변경에 실패했습니다. 관리자 승인에는 SUPABASE_SERVICE_KEY(service_role) secret 이 필요합니다. "
                 f"({exc})"
             ) from exc
         sub.update(update)

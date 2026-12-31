@@ -3,7 +3,7 @@
 화면(ss.view, 주소의 ?view= 와 같다. 그래서 휴대폰과 브라우저의 뒤로가기로 이전 화면에 돌아온다)
 - chat : 기본 화면. 대화 → 조건 카드(눌러서 바꾸기) → 확인 → 플랜
 - trip / pick : 버튼으로 직접 고르는 화면(날짜 / 지역 → 세부 지역 → 매장 → 테마)
-- admin : 운영진 전용(제보 승인, 세부 지역, 데이터 현황)
+- admin : 관리자 전용(제보 승인, 세부 지역, 데이터 현황)
 시간표는 timetable.py 가 매장 공식 예약 페이지에서 읽고, 말로 쓴 요청은 ai/ 가 조건으로 바꾸며, 일정 계산은 engine.py 가 한다.
 """
 
@@ -13,9 +13,11 @@ import hashlib
 import hmac
 import html
 import importlib
+import json
 import os
 import re
 import sys
+import time as clock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta
 
@@ -23,7 +25,7 @@ import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "sinbi", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site", "ai.find_open")
+LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "sinbi", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site", "ai.find_open", "ai.evaluate")
 
 
 def process_started() -> float:
@@ -71,6 +73,7 @@ import travel  # noqa: E402
 from ai import agent as ai_agent  # noqa: E402
 from ai import client as ai_client  # noqa: E402
 from ai import parse_request as ai_request  # noqa: E402
+from ai import evaluate  # noqa: E402
 from ai import find_open  # noqa: E402
 from ai import read_photo  # noqa: E402
 from ai import read_site as site_reader  # noqa: E402
@@ -341,7 +344,7 @@ def init_state() -> None:
     ss.setdefault("plan_no", 0)        # 몇 번째 계산 결과인지(지난 결과의 단추를 숨기는 데 쓴다)
     ss.setdefault("detail", None)      # 대화에서 자세히 펼친 플랜 번호
     ss.setdefault("base_plan", 0)      # 말로 고칠 때 기준이 되는 플랜(마지막으로 펼친 것)
-    ss.setdefault("recorded", set())   # 이번 접속에서 운영진 목록에 남긴 테마
+    ss.setdefault("recorded", set())   # 이번 접속에서 관리자 목록에 남긴 테마
     ss.setdefault("trip_busy", {})     # 날짜 화면에서 고치는 중인 비울 시간 {일차 번호: [[시작 분, 끝 분]]}
     ss.setdefault("manual", {})        # 직접 입력한 시간표 {매장 id: {테마 id: {...}}} (timetable.apply_manual 참고)
     ss.setdefault("manual_rows", {})   # 입력칸에 채울 값 {매장 id: [{"name","duration_min","genre","times"}]}
@@ -444,7 +447,7 @@ dataset = current_dataset(store_obj)
 stores_by_id = store_lookup(dataset)
 all_themes = dataset.get("themes", [])
 approved_themes = [t for t in all_themes if t.get("status", "approved") == "approved" or t["id"] in ss.temp_themes]
-hidden_ids = {t["id"] for t in approved_themes if t.get("hidden")}   # 운영진이 숨긴 테마
+hidden_ids = {t["id"] for t in approved_themes if t.get("hidden")}   # 관리자가 숨긴 테마
 approved_themes = [t for t in approved_themes if t["id"] not in hidden_ids]
 
 # st.rerun() 직전에 띄운 메시지는 사라지므로 다음 실행에서 한 번 보여준다
@@ -570,7 +573,7 @@ def saved_themes(store_id: str) -> list[dict]:
 
 
 def record(sid: str, themes: list[dict]) -> None:
-    """처음 읽은 테마를 운영진 목록에 남긴다. 이용자가 막 등록한 매장은 승인 전이라 남기지 않는다."""
+    """처음 읽은 테마를 관리자 목록에 남긴다. 이용자가 막 등록한 매장은 승인 전이라 남기지 않는다."""
     if sid in ss.temp_stores:
         return
     known = {t["id"] for t in all_themes} | ss.recorded
@@ -765,7 +768,7 @@ def save_manual(store: dict, themes: list[dict], rows: list[dict], day: str, sha
     ss.manual_rows = {k: v for k, v in ss.manual_rows.items() if k != sid}
     ss.manual_form = ss.get("manual_form", 0) + 1
     ss.result = None
-    ss.manual_note = (sid, "success", f"✍️ 테마 {len(entries)}개의 시간표를 저장했습니다. 위에서 담아 주세요." + (" 운영진이 승인하면 모두에게 보입니다." if sent else ""))
+    ss.manual_note = (sid, "success", f"✍️ 테마 {len(entries)}개의 시간표를 저장했습니다. 위에서 담아 주세요." + (" 관리자가 승인하면 모두에게 보입니다." if sent else ""))
     return None
 
 
@@ -799,7 +802,7 @@ def manual_editor(store: dict, themes: list[dict]) -> None:
                     times = st.text_input("시작 시각", value=", ".join(r["times"]), key=f"m_times_{k}", max_chars=300, placeholder="예: 10:30, 12:00, 오후 1시 30분")
                     genre = st.text_input("장르 (선택)", value=r["genre"] or "", key=f"m_genre_{k}", max_chars=40)
                 values.append({"id": r["id"], "name": r["name"] if r["id"] else name, "minutes": minutes, "times": times, "genre": genre})
-            share = st.checkbox("그날의 전체 시간표예요. 운영진에게도 보내기 (승인되면 다른 사람도 볼 수 있어요)", value=False, key=f"manual_share_{sid}_{version}")
+            share = st.checkbox("그날의 전체 시간표예요. 관리자에게도 보내기 (승인되면 다른 사람도 볼 수 있어요)", value=False, key=f"manual_share_{sid}_{version}")
             saved = st.form_submit_button("💾 시간표 저장", type="primary", width="stretch")
         if saved:
             problem = save_manual(store, themes, values, day, share)
@@ -1565,7 +1568,7 @@ def sheet_check(need: list[dict]) -> None:
                 minutes = st.number_input("몇 분 테마인가요?", 10, 300, value=r.get("duration_min") or item.get("min"), step=5, key=f"sheet_min_{no}_{i}")
                 times = st.text_input("시작 시각", value=", ".join(r["times"]), key=f"sheet_times_{no}_{i}", max_chars=300, placeholder="예: 10:30, 12:00")
             rows.append({"want": want, "id": item.get("id"), "name": item.get("name") or name, "minutes": minutes, "times": times, "genre": r.get("genre") or item.get("genre")})
-        share = st.checkbox("그날의 전체 시간표예요. 운영진에게도 보내기 (승인되면 다른 사람도 볼 수 있어요)", key=f"sheet_share_{no}")
+        share = st.checkbox("그날의 전체 시간표예요. 관리자에게도 보내기 (승인되면 다른 사람도 볼 수 있어요)", key=f"sheet_share_{no}")
         done = st.form_submit_button("🧺 체크한 테마 담기", type="primary", width="stretch")
     if st.button("✖️ 다시 넣기", key="sheet_cancel", type="tertiary"):
         ss.sheet, ss.sheet_no = None, no + 1
@@ -1687,7 +1690,7 @@ def guess_region(text: str) -> str | None:
 
 
 def region_tree() -> dict[str, list[str]]:
-    """{지역: [세부 지역]}. 운영진이 등록한 분류에, 매장에 이미 쓰고 있는 이름을 더한다."""
+    """{지역: [세부 지역]}. 관리자가 등록한 분류에, 매장에 이미 쓰고 있는 이름을 더한다."""
     out = {k: list(dict.fromkeys(region_tools.plain_area(a) for a in v)) for k, v in (dataset.get("regions") or {}).items()}
     for area_of in (lambda x: region_tools.plain_area(x.get("area")), lambda x: region_tools.classify(x, out)[1]):   # 이름 있는 세부 지역을 먼저 모은 뒤, 나머지를 기타로 묶는다
         for x in dataset.get("stores", []):
@@ -1835,7 +1838,7 @@ def lookup_store(query: str) -> None:
             if not url:
                 save_store_request(query, "")
                 ss.lookup = manual_store(query, "")
-                ss.lookup_note = ("warning", "이름만으로 공식 홈페이지를 찾지 못해 운영진에게 전달했습니다. 홈페이지 주소를 넣거나, 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
+                ss.lookup_note = ("warning", "이름만으로 공식 홈페이지를 찾지 못해 관리자에게 전달했습니다. 홈페이지 주소를 넣거나, 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
                 return
         found = timetable.inspect_url(url)
         if found["kind"] == "text":
@@ -1845,7 +1848,7 @@ def lookup_store(query: str) -> None:
             if not found["themes"]:
                 save_store_request(found["name"] if is_url else query, found["url"])
                 ss.lookup = manual_store(found["name"] if is_url else query, found["url"])
-                ss.lookup_note = ("warning", "이 홈페이지에서는 시간표를 자동으로 읽지 못했습니다. 운영진에게 전달했습니다. 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
+                ss.lookup_note = ("warning", "이 홈페이지에서는 시간표를 자동으로 읽지 못했습니다. 관리자에게 전달했습니다. 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
                 return
         if not is_url:
             found["name"] = query
@@ -1854,7 +1857,7 @@ def lookup_store(query: str) -> None:
     except (timetable.TimetableError, llm.LLMError) as exc:
         saved = save_store_request(query, url if is_url else "")
         ss.lookup = manual_store("" if is_url else query, url if is_url else "")
-        ss.lookup_note = ("warning", str(exc) + (" 운영진에게 전달했습니다." if saved else "") + " 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
+        ss.lookup_note = ("warning", str(exc) + (" 관리자에게 전달했습니다." if saved else "") + " 아래에서 매장을 추가하고 시간표를 직접 입력할 수 있습니다.")
 
 
 def add_store(found: dict, branch: dict | None, region: str) -> None:
@@ -1898,7 +1901,7 @@ def add_store(found: dict, branch: dict | None, region: str) -> None:
     ss.temp_themes.update({t["id"]: t for t in keep})
     saved = save_store_request(store["name"], store["booking_url"], store, keep)
     ss.lookup = None
-    ss.lookup_note = ("success", f"🎉 {store['name']}의 테마 {len(keep)}개를 불러왔습니다. " + ("운영진이 승인하면 모두에게 보입니다." if saved else "지금 일정에만 쓸 수 있습니다."))
+    ss.lookup_note = ("success", f"🎉 {store['name']}의 테마 {len(keep)}개를 불러왔습니다. " + ("관리자가 승인하면 모두에게 보입니다." if saved else "지금 일정에만 쓸 수 있습니다."))
     ss.next_region, ss.open_store = region, store["id"]
 
 
@@ -2055,22 +2058,22 @@ def usage() -> None:
 
 
 # ===========================================================================
-# 운영진 화면
+# 관리자 화면
 # ===========================================================================
 def admin_view() -> None:
     if st.button("← 일정 짜기로 돌아가기", key="back_main", type="tertiary"):
         go("chat")
-    st.subheader("🔐 운영진")
+    st.subheader("🔐 관리자")
     admin_pw = str(secrets.get("ADMIN_PASSWORD") or "").strip()
     if not admin_pw or admin_pw == "change-me":
         st.warning(
-            "`ADMIN_PASSWORD` secret 이 없거나 예시 값(`change-me`) 그대로라 운영진 화면이 잠겨 있습니다. "
+            "`ADMIN_PASSWORD` secret 이 없거나 예시 값(`change-me`) 그대로라 관리자 화면이 잠겨 있습니다. "
             "로컬은 `.streamlit/secrets.toml`(예시: `.streamlit/secrets.toml.example`), "
             "Streamlit Cloud 는 앱 → **Settings → Secrets** 에 `ADMIN_PASSWORD = \"...\"` 를 추가해 주세요."
         )
     elif not ss.admin_ok:
-        st.caption("제보 승인, 매장과 지역 관리, 현황은 운영진만 볼 수 있습니다.")
-        entered = st.text_input("운영진 비밀번호", type="password", key="admin_pw_input")
+        st.caption("제보 승인, 매장과 지역 관리, 현황은 관리자만 볼 수 있습니다.")
+        entered = st.text_input("관리자 비밀번호", type="password", key="admin_pw_input")
         if st.button("로그인", key="admin_login", type="primary"):
             if hmac.compare_digest(str(entered).encode("utf-8"), admin_pw.encode("utf-8")):
                 ss.admin_ok = True
@@ -2079,13 +2082,13 @@ def admin_view() -> None:
                 st.error("비밀번호가 맞지 않습니다.")
     else:
         top1, top2 = st.columns([4, 1])
-        top1.success("운영진 인증 완료")
+        top1.success("관리자 인증 완료")
         if top2.button("로그아웃", key="admin_logout"):
             ss.admin_ok = False
             st.rerun()
         if not store_obj.can_review:
             st.warning("저장하려면 `SUPABASE_SERVICE_KEY`(service_role) secret 이 필요합니다.")
-        t_review, t_catalog, t_area, t_data = st.tabs(["📨 제보", "🏠 매장·테마", "🗺️ 지역", "📦 현황"])
+        t_review, t_catalog, t_area, t_data, t_eval = st.tabs(["📨 제보", "🏠 매장·테마", "🗺️ 지역", "📦 현황", "🧪 AI 평가"])
         with t_catalog:
             admin_catalog()
         with t_review:
@@ -2094,6 +2097,109 @@ def admin_view() -> None:
             admin_areas()
         with t_data:
             admin_data()
+        with t_eval:
+            admin_eval()
+        if ss.get("eval_run"):   # 화면을 다 그린 뒤 한 문장을 채점하고 다시 그린다
+            for _ in range(4):
+                st.empty()
+            eval_step(ss.eval_run, evaluate.load(), str(secrets.get("GEMINI_MODEL") or "") or ai_client.DEFAULT_MODEL)
+
+
+EVAL_GAP_S = 4.5   # 무료 등급의 1분당 횟수를 넘지 않게 AI 를 부르는 간격
+
+
+@st.cache_data(show_spinner=False)
+def eval_baseline(version: tuple) -> list[dict]:
+    return evaluate.baseline(evaluate.load())
+
+
+def eval_columns(runs: list[dict]) -> list[dict]:
+    """항목별 정확도 비교표. 왼쪽부터 규칙만 → 오래된 평가 → 최근 평가."""
+    columns = [("규칙만 (AI 없음)", evaluate.report(eval_baseline(CODE_VERSION)))] + [(f"{r['at'][5:16].replace('-', '/').replace('T', ' ')} {r['memo']}".strip(), r["report"]) for r in runs]
+    show = lambda value: {name: value(rep) for name, rep in columns}  # noqa: E731
+    rows = [{"": "✅ 문장 전체를 맞힘", **show(lambda x: evaluate.percent(x["all"]))}]
+    rows += [{"": f"항목 · {label}", **show(lambda x, k=k: evaluate.percent(x["items"].get(k) or {"right": 0, "total": 0}))} for k, label in evaluate.ITEMS.items()]
+    rows += [{"": f"종류 · {k}", **show(lambda x, k=k: evaluate.percent(x["kinds"].get(k) or {"right": 0, "total": 0}))} for k in columns[0][1]["kinds"]]
+    ai = lambda text: lambda x: text(x) if x["calls"] else "-"  # noqa: E731
+    rows += [
+        {"": "⏱️ 응답시간 중간값 / 최대", **show(ai(lambda x: f"{x['seconds']['median']:.1f}초 / {x['seconds']['max']:.1f}초"))},
+        {"": "🔢 AI 호출 / 토큰(입력·출력)", **show(ai(lambda x: f"{x['calls']}회 / {x['input']:,}·{x['output']:,}"))},
+        {"": "💰 유료였다면 30문장 비용", **show(ai(lambda x: f"${x['usd']:.4f}" if x["usd"] is not None else "요금 미확인"))},
+        {"": "⚠️ AI 오류", **show(ai(lambda x: f"{x['errors']}건"))},
+    ]
+    return rows
+
+
+def admin_eval() -> None:
+    """요청 30문장을 실제 AI 에 넣어 보고 정답과 비교한다."""
+    data = evaluate.load()
+    cases = data["cases"]
+    st.markdown(f"**🧪 요청 {len(cases)}문장으로 AI 채점하기**")
+    st.caption("쉬운 요청, 여러 조건이 섞인 요청, 모호한 요청, 못 하는 요청, 규칙을 무시하라는 요청이 섞여 있습니다. 정답은 미리 정해 두었고, 채점은 AI가 아니라 코드가 합니다.")
+    model = str(secrets.get("GEMINI_MODEL") or "") or ai_client.DEFAULT_MODEL
+    run = ss.get("eval_run")
+    if run:
+        done = len(run["rows"])
+        st.progress(done / len(cases), f"🧪 {done}/{len(cases)}문장 채점 중입니다. 이 화면을 닫지 마세요")
+        if st.button("⏹️ 그만하기", key="eval_stop"):
+            ss.eval_run = None
+            st.rerun()
+        for _ in range(8):   # 채점하는 동안 앞 화면의 단추와 표가 흐리게 남지 않게 자리를 비운다
+            st.empty()
+        return
+    if not has_ai_key():
+        st.info("`GEMINI_API_KEY` secret 을 넣으면 채점할 수 있습니다.")
+    else:
+        memo = st.text_input("이번 평가 이름", key="eval_memo", max_chars=20, placeholder="예: 고치기 전")
+        st.caption(f"3~5분 걸리고 AI를 45번 안팎으로 씁니다. 앱 전체의 하루 한도({MAX_AI_PER_DAY}번)에 포함됩니다. 모델: {model}")
+        if st.button("▶️ 평가 시작", key="eval_start", type="primary", width="stretch"):
+            ss.eval_run = {"memo": memo.strip(), "rows": [], "next_at": 0.0}
+            st.rerun()
+    if ss.get("eval_note"):
+        st.warning(ss.eval_note)
+    try:
+        runs = store_obj.evals()
+    except storage_mod.StorageError as exc:
+        st.warning(str(exc))
+        runs = []
+    if ss.get("eval_last") and all(r["at"] != ss.eval_last["at"] for r in runs):   # 저장하지 못한 결과도 이번 접속에서는 볼 수 있다
+        runs.append(ss.eval_last)
+    table = eval_columns(runs[-3:])
+    st.dataframe(table, hide_index=True, width="stretch", height=35 * (len(table) + 1) + 3)
+    if not runs:
+        st.caption("아직 AI로 채점한 기록이 없습니다. '규칙만'은 AI 없이 간단한 규칙으로 읽었을 때의 점수입니다.")
+        return
+    last = runs[-1]
+    texts = {c["id"]: c["text"] for c in cases}
+    wrong = [r for r in last["rows"] if not r["ok"]]
+    with st.expander(f"🔎 최근 평가에서 틀린 문장 {len(wrong)}개", expanded=bool(wrong)):
+        for r in wrong:
+            why = "AI 오류: " + r["error"] if r["error"] else "틀린 항목: " + ", ".join(evaluate.ITEMS[k] for k, good in r["items"].items() if not good)
+            st.markdown(f"**{r['id']}. {plain(texts.get(r['id'], ''))}** · {plain(why)}")
+            st.code(r["got"], language=None, wrap_lines=True)
+    st.download_button("⬇️ 최근 평가 결과 내려받기", json.dumps(last, ensure_ascii=False, indent=1), file_name="ai-eval.json", mime="application/json", key="eval_download")
+    st.caption("개선할 때는 이 파일을 Claude에게 보내 주세요. 개인정보나 키는 들어 있지 않습니다.")
+
+
+def eval_step(run: dict, data: dict, model: str) -> None:
+    """한 문장을 채점하고 화면을 다시 그린다. 끝나면 결과를 저장한다."""
+    clock.sleep(max(0.0, min(run["next_at"] - clock.time(), 30)))
+    begin = clock.time()
+    row = evaluate.run_case(data["cases"][len(run["rows"])], data, str(secrets["GEMINI_API_KEY"]).strip(), model, lambda: ai_limit().take(today_kst()))
+    if row["error"] in ("quota", "limit", "auth", "no_key"):   # 계속해도 같은 오류가 난다
+        ss.eval_run = None
+        ss.eval_note = {"quota": "AI 무료 사용량이 차서 멈췄습니다. 몇 분 뒤나 내일 다시 해 주세요.", "limit": "오늘 앱 전체의 AI 사용 횟수를 다 써서 멈췄습니다. 내일 다시 해 주세요."}.get(row["error"], "AI 키나 모델 설정에 문제가 있어 멈췄습니다.")
+        st.rerun()
+    rows = [*run["rows"], row]
+    ss.eval_run = {**run, "rows": rows, "next_at": begin + EVAL_GAP_S * max(row["calls"], 1)}
+    if len(rows) == len(data["cases"]):
+        result = {"at": datetime.now(engine.KST).isoformat(timespec="seconds"), "memo": run["memo"], "model": model, "prompt": evaluate.version(), "report": evaluate.report(rows, model), "rows": rows}
+        ss.eval_run, ss.eval_last, ss.eval_note = None, result, None
+        try:
+            store_obj.save_eval(result)
+        except storage_mod.StorageError as exc:
+            ss.eval_note = f"{exc} 새로고침하면 사라지니 결과를 내려받아 두세요."
+    st.rerun()
 
 
 def read_price_table(text: str) -> tuple[dict[str, int], bool]:
@@ -2186,7 +2292,7 @@ ADD_COLUMNS = {"테마": "name", "소요(분)": "duration_min", "시작 시각":
 
 
 def read_into_table(sid: str, read) -> None:
-    """AI 로 읽은 테마를 표에 채운다. 저장은 운영진이 확인한 뒤에 한다."""
+    """AI 로 읽은 테마를 표에 채운다. 저장은 관리자가 확인한 뒤에 한다."""
     key = ai_key()
     if not key:
         ss.add_note = (sid, "warning", "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다. 표에 직접 적어 주세요.")
@@ -2598,7 +2704,7 @@ def catalog_store_form(store: dict) -> None:
 # 매장 등록 칸: 제보 탭에서 쓴다
 # ---------------------------------------------------------------------------
 def register_panel(key: str, name: str = "", region: str | None = None, area: str | None = None, url: str = "", address: str = "") -> dict | None:
-    """운영진이 확인한 값으로 매장을 등록한다. 등록했으면 매장을, 아니면 None 을 돌려준다."""
+    """관리자가 확인한 값으로 매장을 등록한다. 등록했으면 매장을, 아니면 None 을 돌려준다."""
     ss.setdefault(f"rp_url_{key}", url)
     note = f"rp_note_{key}"
 
@@ -2734,7 +2840,7 @@ def catalog_theme_form(store: dict, themes: list[dict]) -> None:
 
 
 def catalog_update(theme: dict, v: dict, rule: dict | None) -> tuple[dict, str | None]:
-    """운영진이 적은 값을 검사해 테마에 반영한다. (새 테마, 문제가 있으면 이유)"""
+    """관리자가 적은 값을 검사해 테마에 반영한다. (새 테마, 문제가 있으면 이유)"""
     table, ok = read_price_table(v["table"])
     if not ok:
         return theme, "인원별 총액은 '2인 50,000 / 3인 69,000'처럼 적어 주세요."
@@ -3043,7 +3149,7 @@ elif ss.view == "pick":
 else:
     chat_view()
     usage()
-    if st.button("🔐 운영진", key="open_admin", type="tertiary"):
+    if st.button("🔐 관리자", key="open_admin", type="tertiary"):
         go("admin")
     if ss.job:   # 플랜을 비교하는 말: 화면을 다 그린 뒤에 물어본다
         run_job()

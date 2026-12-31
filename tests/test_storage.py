@@ -45,7 +45,7 @@ def _sample_theme() -> dict:
         "fear_level": None,
         "tight": True,
         "status": "pending",
-        "source": "사용자 제보(운영진 검토 대기)",
+        "source": "사용자 제보(관리자 검토 대기)",
         "store": {"id": "custom_store1", "name": "테스트 매장", "region": "대구", "district": None, "address": "대구 중구 테스트로 1", "lat": None, "lng": None, "booking_url": "https://example.com/booking"},
     }
 
@@ -216,7 +216,7 @@ def test_supabase_areas_use_one_approved_row(data_dir: Path):
     assert {s["id"]: s for s in st.dataset()["stores"]}["seoul_escape_hongdae"]["area"] == "건대"
 
 
-# ---------------------------------------------------------------- 운영진 설정과 테마 목록(Supabase)
+# ---------------------------------------------------------------- 관리자 설정과 테마 목록(Supabase)
 class _Table:
     """submissions 의 설정 한 줄과 themes 쓰기를 흉내 낸다."""
 

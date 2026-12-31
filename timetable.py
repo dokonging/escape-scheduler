@@ -1,7 +1,7 @@
 """timetable.py — 매장 공식 예약 페이지에서 시간표를 읽어 온다.
 
 원칙
-- 이용자가 매장을 열거나, 운영진이 등록된 매장의 테마를 불러올 때만 조회한다(정기 수집 없음). 결과는 30분 동안 다시 쓴다.
+- 이용자가 매장을 열거나, 관리자가 등록된 매장의 테마를 불러올 때만 조회한다(정기 수집 없음). 결과는 30분 동안 다시 쓴다.
 - robots.txt 가 막은 경로는 조회하지 않는다. 다른 방탈출 정보 서비스는 대상이 아니다.
 - 입력 URL 은 공인 IP 의 http/https 만 허용한다(내부망 접근 차단). 리다이렉트도 매번 다시 검사한다.
 
@@ -514,7 +514,7 @@ def load_store(store: dict[str, Any], saved: list[dict[str, Any]], days: list[da
 
 
 def without_minutes(store: dict[str, Any], saved: list[dict[str, Any]], days: list[date], today: date) -> list[dict[str, Any]]:
-    """예약 화면에 소요시간이 없어 목록에 넣지 못한 테마들. 운영진이 몇 분인지 적으면 쓸 수 있다."""
+    """예약 화면에 소요시간이 없어 목록에 넣지 못한 테마들. 관리자가 몇 분인지 적으면 쓸 수 있다."""
     known, out = {_norm(t["name"]) for t in saved}, {}
     for d in days if is_live(store) else []:
         try:
