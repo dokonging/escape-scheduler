@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-249%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-262%20passed-brightgreen)
 
 ---
 
@@ -148,7 +148,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 249개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 262개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -351,7 +351,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-249 passed
+262 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -379,9 +379,9 @@ $ python tests/test_engine.py
 | `test_find_open.py` (16) | 예약 오픈 시간 찾기: 원문에 없는 답 버리기, 다른 매장 글 빼기 |
 | `test_sites.py` (23) | 공식 사이트 찾기(제목으로 확인, 모음 사이트 제외, 같은 브랜드는 한 사이트), 적은 시간표 읽기, 네이버 자동 접속 차단, 원문에 없는 이름·시각 버리기 |
 | `test_regions.py` (6) | 분류 이름 변경·이동·삭제, 매장이 사라지지 않음 |
-| `test_ai_agent.py` (25) | 도구 5개 제한, 일정 밖 요청 거절, 확인 전 계산 차단, 호출 상한, 근거 없는 숫자 차단, 대화로 수정, 불가능할 때 대안 |
+| `test_ai_agent.py` (36) | 도구 5개 제한, 일정 밖 요청 거절, 확인 전 계산 차단, 호출 상한, 근거 없는 숫자 차단, 대화로 수정, 불가능할 때 대안 |
 | `test_ai_assistant.py` (50) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
-| `test_app_smoke.py` (42) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_app_smoke.py` (44) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.

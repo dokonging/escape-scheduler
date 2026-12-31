@@ -1610,7 +1610,26 @@ def take_sheet(rows: list[dict], day: str, share: bool) -> str | None:
     return None
 
 
+def start_over() -> None:
+    """대화, 조건, 담은 테마, 플랜을 비운다. 이용자가 넣은 시간표는 남겨 다시 넣지 않아도 되게 한다."""
+    ss.trip, ss.draft, ss.result, ss.edit_note, ss.job, ss.sheet, ss.detail = (None,) * 7
+    ss.cart, ss.chat, ss.pending_texts, ss.need_sheet, ss.open_found = {}, [], [], [], {}
+    ss.base_plan, ss.sheet_no = 0, ss.sheet_no + 1
+    for key, value in OPT_DEFAULTS.items():
+        ss[key] = value
+
+
+def new_plan_button(key: str) -> None:
+    """잘못 눌러 플랜을 잃지 않게 한 번 더 확인한다."""
+    with st.popover("🆕 새 일정 짜기"):
+        st.markdown("지금 대화와 플랜을 지우고 처음부터 시작할까요?")
+        st.caption("직접 넣은 시간표는 남아 있어서, 같은 테마는 이름만 말해도 담을 수 있어요.")
+        st.button("🆕 네, 새로 시작할게요", key=key, type="primary", on_click=start_over)
+
+
 def chat_view() -> None:
+    if ss.trip or ss.chat or ss.cart:
+        new_plan_button("reset")
     shown = ss.chat[-10:]
     for m in [{"role": "assistant", "text": GREETING}, *shown] if len(ss.chat) <= 10 else shown:
         if m.get("plans"):
@@ -1621,6 +1640,8 @@ def chat_view() -> None:
         show_bubble("assistant", JOB_TEXT[ss.job["kind"]])
         if ss.job["kind"] not in LATE_JOBS:
             run_job()
+    if (ss.result or {}).get("plans") and not ss.draft:
+        new_plan_button("reset_after_plan")
     condition_card()
     plans = (ss.result or {}).get("plans") or []
     started = bool(ss.trip or ss.draft)
@@ -1644,12 +1665,6 @@ def chat_view() -> None:
     with st.container(horizontal=True, key="chat_tools"):
         if not started and st.button("🖱️ 직접 고르기", key="open_manual"):
             go("trip")
-        if (ss.trip or ss.chat) and st.button("🔄 처음부터 다시", key="reset", type="tertiary"):
-            ss.trip, ss.draft, ss.result, ss.edit_note, ss.job = None, None, None, None, None
-            ss.cart, ss.chat, ss.pending_texts, ss.need_sheet, ss.sheet = {}, [], [], [], None
-            for key, value in OPT_DEFAULTS.items():
-                ss[key] = value
-            st.rerun()
 
 
 def store_area(store: dict) -> str:

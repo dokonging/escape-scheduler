@@ -21,6 +21,7 @@ from tests.test_app_smoke import data_dir  # noqa: E402,F401
 
 D1, D2 = "2027-01-21", "2027-01-22"
 KEY = "test-secret-key-123"
+from ai import parse_request  # noqa: E402
 
 
 def ctx(cart=None):
@@ -362,3 +363,24 @@ def test_out_of_scope_request_gets_the_fixed_answer(monkeypatch):
     send(at, "4명으로 바꾸고 후기도 알려 줘")
     last = at.session_state["chat"][-1]["text"]
     assert "4명으로 바꿀게요" in last and pr.CANNOT in last and "👥 4명" in card(at)["changed"]
+
+
+@pytest.mark.parametrize("said, shown", [
+    ("플랜 에이는 여유 있고, 플랜 비는 첫날에 몰고, 플랜 씨는 밤늦게까지 합니다.", "플랜 A는 여유 있고, 플랜 B는 첫날에 몰고, 플랜 C는 밤늦게까지 합니다."),
+    ("플랜에이와 플랜 디", "플랜 A와 플랜 D"),
+    ("플랜 비교는 플랜 시간표로, 플랜이 좋아요. 플랜 A는 그대로", "플랜 비교는 플랜 시간표로, 플랜이 좋아요. 플랜 A는 그대로"),
+])
+def test_plan_names_are_letters(monkeypatch, said, shown):
+    monkeypatch.setattr(client, "run_tools", lambda *a, **k: said)
+    assert agent.respond("설명해 줘", toolbox(), {"status": "-"}, [], 0, KEY) == shown
+
+
+@pytest.mark.parametrize("text, ok", [("1월 7일 입졸 시간표 짜줘", True), ("시간표 짜기", True), ("일정 좀 짜줘", True), ("맛집 일정 추천", False), ("테마 추천", False), ("일정 후기 알려줘", False), ("오늘 날씨", False)])
+def test_planning_words(text, ok):
+    assert parse_request.is_planning(text) is ok
+
+
+def test_wrongly_declined_planning_request_is_answered(monkeypatch):
+    monkeypatch.setattr(client, "run_tools", lambda prompt, system, tools, execute, *a, **k: execute("decline_request", {}) and "")
+    assert "일정 계산하기" in agent.respond("입졸 시간표 짜줘", toolbox(), {"status": "-"}, [], 0, KEY)
+    assert agent.respond("오늘 날씨 어때", toolbox(), {"status": "-"}, [], 0, KEY) == parse_request.OUT_OF_SCOPE

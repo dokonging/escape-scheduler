@@ -132,7 +132,7 @@ def parse_rules(text: str, catalog: list[dict[str, Any]], days: list[str]) -> di
         flat, day = _norm(clause), day_in(clause)
         negative = bool(re.search(r"빼|말고|제외|싫", clause))
         found = [t for t in catalog if len(_norm(t["name"])) >= 2 and _norm(t["name"]) in flat]
-        if not found and re.search(r"전부|모두|다\s?하|전체", clause):
+        if not found and re.search(r"전부|모두|다\s?하|전체|입졸", clause):
             words = [_norm(w) for w in clause.split() if len(_norm(w)) >= 3]
             found = [t for t in catalog if any(w in _norm(t["store"]) for w in words)]
         for t in found:

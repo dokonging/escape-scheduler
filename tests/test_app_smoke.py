@@ -244,6 +244,36 @@ def test_reset_starts_over():
     at.button(key="reset").click()
     run(at)
     assert at.session_state["trip"] is None and at.session_state["cart"] == {} and at.session_state["opt_players"] == 2 and len(bubbles(at)) == 1
+    assert not has_button(at, "reset")   # 처음 화면에는 나오지 않는다
+
+
+def test_request_to_plan_is_not_refused(monkeypatch: pytest.MonkeyPatch):
+    """담은 테마가 있으면 "입졸 시간표 짜줘"에 할 수 없다고 하거나 테마를 다시 묻지 않는다."""
+    from ai import client
+
+    wrong = {"trip_dates": ["2027-01-07"], "missing_info": ["입졸을 원하시는 테마가 무엇인가요?"], "unsupported_requests": ["입졸 시간표 짜기"]}
+    monkeypatch.setattr(client, "generate_json", lambda *a, **k: wrong)
+    at = give_sheet(run(AppTest.from_file(APP, default_timeout=60)), "대구", "플러스이스케이프 · 대구 > 동구", "처음테마 60분 14:00")
+    take_sheet(at)
+    ask(at, "당일치기로, 1월 7일 입졸 시간표 짜줘", confirm=False)
+    last = at.session_state["chat"][-1]["text"]
+    assert "할 수 없" not in last and "테마가 무엇" not in last and at.session_state["draft"]["trip_dates"] == ["2027-01-07"]
+    at.button(key="ai_confirm").click()
+    run(at)
+    assert at.session_state["result"]["ok"]
+
+
+def test_new_plan_after_result_keeps_given_timetable():
+    at = give_sheet(start("당일치기"), "대구", "플러스이스케이프 · 대구 > 동구", "처음테마 60분 14:00")
+    take_sheet(at)
+    at.button(key="run_btn").click()
+    run(at)
+    assert at.session_state["result"]["ok"]
+    at.button(key="reset_after_plan").click()
+    run(at)
+    assert not at.session_state["cart"] and at.session_state["result"] is None and len(bubbles(at)) == 1
+    ask(at, "1월 22일 당일치기, 처음테마 하고 싶어")   # 넣어 둔 시간표는 다시 넣지 않아도 된다
+    assert [c["name"] for c in at.session_state["cart"].values()] == ["처음테마"] and at.session_state["result"]["ok"]
 
 
 # --------------------------------------------------------------------------- 직접 고르기
