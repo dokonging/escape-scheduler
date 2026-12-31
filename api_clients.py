@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import html
 import math
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping
 
@@ -152,10 +154,15 @@ class KakaoLocalClient:
                 break
         return [h for h in found.values() if "방탈출" in h["category"] or "방탈출" in str(h["name"]) or "이스케이프" in str(h["name"])]
 
-    def search_web(self, query: str, size: int = 15) -> list[str]:
-        """다음 웹문서 검색 결과의 주소들. https://developers.kakao.com/docs/ko/daum-search/dev-guide"""
+    def search_docs(self, query: str, size: int = 15) -> list[dict[str, str]]:
+        """다음 웹문서 검색 결과 [{"text": 제목과 요약, "url"}]. https://developers.kakao.com/docs/ko/daum-search/dev-guide"""
         data = self._get("https://dapi.kakao.com/v2/search/web", {"query": query, "size": size})
-        return [str(d.get("url") or "") for d in data.get("documents") or []]
+        plain = lambda v: html.unescape(re.sub(r"</?b>", "", str(v or "")))  # noqa: E731
+        return [{"text": f"{plain(d.get('title'))} {plain(d.get('contents'))}".strip(), "url": str(d.get("url") or "")} for d in data.get("documents") or []]
+
+    def search_web(self, query: str, size: int = 15) -> list[str]:
+        """웹문서 검색 결과의 주소들."""
+        return [d["url"] for d in self.search_docs(query, size)]
 
     def find_rest(self, region: str, areas: list[str]) -> list[dict[str, Any]]:
         """그 지역의 방탈출 매장 가운데 ``areas``(이미 정한 세부 지역) 어디에도 속하지 않는 곳."""

@@ -23,7 +23,7 @@ import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "sinbi", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site")
+LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "sinbi", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site", "ai.find_open")
 
 
 def process_started() -> float:
@@ -71,6 +71,7 @@ import travel  # noqa: E402
 from ai import agent as ai_agent  # noqa: E402
 from ai import client as ai_client  # noqa: E402
 from ai import parse_request as ai_request  # noqa: E402
+from ai import find_open  # noqa: E402
 from ai import read_photo  # noqa: E402
 from ai import read_site as site_reader  # noqa: E402
 
@@ -252,6 +253,16 @@ def open_timeline_html(items: list[dict], live: tuple = ()) -> str:
     return "".join(out)
 
 
+def theme_store(tid: str, ds: dict) -> str | None:
+    return next((t.get("store_id") for t in ds.get("themes", []) if t["id"] == tid), None) or (ss.cart.get(tid) or {}).get("store_id")
+
+
+def open_text(rule: dict, visit: str) -> str:
+    """'1/7(목) 00:00 오픈 (방문 7일 전)'. 날짜는 코드가 계산한다."""
+    day = date.fromisoformat(visit) - timedelta(days=rule["days_before"])
+    return f"{engine.date_label_ko(day.isoformat())} {rule['time']} 오픈 (방문 {rule['days_before']}일 전)"
+
+
 def render_plan(plan: dict, ds: dict) -> None:
     """플랜 1개: 요약 → 날짜별 타임라인 → 예약 오픈 일정 → 비용·점수(접힘)."""
     players = plan.get("players", 2)
@@ -283,6 +294,11 @@ def render_plan(plan: dict, ds: dict) -> None:
     known = [it for it in plan.get("open_timeline", []) if not it.get("rule_unknown") or it["theme_id"] in plan.get("_live", ())]
     show_html(open_timeline_html(known, plan.get("_live", ())))
     others = [it for it in plan.get("open_timeline", []) if it not in known]
+    told = [(it, rule) for it in others if (rule := (ss.open_found or {}).get(theme_store(it["theme_id"], ds)))]
+    if told:
+        rows = "".join(f'<div>{theme_name_html(it["theme_name"], item_store(it))} <span class="es-sub">{esc(open_text(rule, it["visit_date"]))}</span> {booking_link(rule["url"], "출처")} {booking_link(it.get("booking_url"), "예약 페이지")}</div>' for it, rule in told)
+        show_html(f'<div class="es-open"><div>🤖 검색해서 찾은 오픈 시간 · 바뀌었을 수 있으니 매장에서 한 번 더 확인하세요</div>{rows}</div>')
+        others = [it for it in others if all(it is not x for x, _ in told)]
     if others:
         rows = "".join(f'<div>{theme_name_html(it["theme_name"], item_store(it))} <span class="es-sub">{esc(engine.date_label_ko(it["visit_date"]))} {esc(it["visit_start"])} 방문</span> {booking_link(it.get("booking_url"), "예약 페이지")}</div>' for it in others)
         show_html(f'<div class="es-open"><div>🔎 오픈 시각은 매장에서 확인하세요</div>{rows}</div>')
@@ -332,6 +348,7 @@ def init_state() -> None:
     ss.setdefault("need_sheet", [])    # 시간표가 없어 이용자에게 받아야 하는 테마 [{"store_id" 또는 None, "name"}]
     ss.setdefault("sheet", None)       # 대화에서 읽은 시간표(확인 전) {"store_id"/"name"/"region", "rows", "note"}
     ss.setdefault("sheet_no", 0)
+    ss.setdefault("open_found", {})    # 검색해서 찾은 예약 오픈 시간 {매장 id: {"days_before","time","url"} 또는 None}
     ss.setdefault("known_themes", {})  # 대화에 나온 매장에서 불러온 테마 {id: {"store_id","name","genre","min"}}
     ss.setdefault("pending_texts", []) # 아직 반영되지 않은 요청들(되물음에 이어서 답할 때 함께 읽는다)
     ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None, "pace": 패기(분)}
@@ -670,7 +687,10 @@ def rows_for(sid: str, themes: list[dict]) -> list[dict]:
 
 
 def read_files(files: list, text: str = "") -> tuple[list[dict], int, str | None]:
-    """캡처 사진과 글에서 시간표를 읽는다. (테마들, 마감이라 뺀 시각 수, 문제). 간단히 적은 글은 AI 없이 읽는다."""
+    """캡처 사진과 글에서 시간표를 읽는다. (테마들, 마감으로 표시된 시각 수, 문제). 간단히 적은 글은 AI 없이 읽는다.
+
+    예약이 열리기 전에 다른 날 화면을 캡처하므로, 마감된 시각도 그 매장의 시간표로 보고 모두 넣는다.
+    """
     rows, closed = [], 0
     jobs: list = list(files)
     if text.strip():
@@ -690,7 +710,7 @@ def read_files(files: list, text: str = "") -> tuple[list[dict], int, str | None
             found = site_reader.read_text(item, key, model) if isinstance(item, str) else read_photo.read(item.getvalue(), key, model)
         except ai_client.AIError as exc:
             return rows, closed, str(exc)
-        rows += found
+        rows += [{**r, "times": sorted({*r["times"], *(r.get("closed") or [])})} for r in found]
         closed += sum(len(r.get("closed") or []) for r in found)
     return rows, closed, None
 
@@ -700,7 +720,7 @@ def read_photos(sid: str, files: list) -> None:
     if problem:
         ss.manual_note = (sid, "warning", problem)
     else:
-        ss.manual_note = (sid, "success", f"📷 테마 {len(rows)}개를 읽었습니다. 틀린 곳이 없는지 확인하고 저장해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐습니다." if closed else "")) if rows else (sid, "warning", "사진에서 시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 찍어 주세요.")
+        ss.manual_note = (sid, "success", f"📷 테마 {len(rows)}개를 읽었습니다. 틀린 곳이 없는지 확인하고 저장해 주세요." + (f" 마감으로 표시된 시각 {closed}개도 넣었습니다." if closed else "")) if rows else (sid, "warning", "사진에서 시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 찍어 주세요.")
     if rows:
         ss.manual_rows = {**ss.manual_rows, sid: rows}
         ss.manual_form = ss.get("manual_form", 0) + 1   # 입력칸을 새로 만들어 읽은 값을 채운다
@@ -1229,6 +1249,8 @@ def plan_now() -> None:
     plans = ss.result.get("plans") or []
     if has_ai_key() and len(plans) != 1:
         ss.job = {"kind": "explain"}
+    elif has_ai_key() and open_visits():
+        ss.job = {"kind": "opening"}
 
 
 def explain_now() -> None:
@@ -1237,17 +1259,82 @@ def explain_now() -> None:
         text = talk(ai_agent.EXPLAIN if ok else ai_agent.EXPLAIN_FAIL, ss.chat, fallback=False)
     except ai_client.AIError:
         return   # 플랜은 이미 보여 주었으니 AI 를 못 써도 조용히 넘어간다
+    finally:
+        if ok and open_visits():
+            ss.job = {"kind": "opening"}
     if ok:
         ss.draft = before   # 플랜을 비교하는 말이 조건을 바꾸지는 않는다
     if text:
         say("assistant", text)
 
 
+MAX_OPEN = 5   # 한 번에 예약 오픈 시간을 찾아볼 매장 수
+
+
+@st.cache_resource(show_spinner=False)
+def open_cache() -> dict:
+    """{매장 이름: (찾은 날, 결과)}. 같은 매장은 하루에 한 번만 찾는다."""
+    return {}
+
+
+def search_open(store: dict) -> dict | None:
+    """공식 사이트의 글과 카카오 웹 검색에서 예약 오픈 시간을 찾는다. 적혀 있지 않으면 None."""
+    cache, name, today = open_cache(), str(store.get("name") or ""), today_kst()
+    if name in cache and cache[name][0] == today:
+        return cache[name][1]
+    docs, url = [], str(store.get("booking_url") or "")
+    if url and not timetable.is_naver(url):
+        try:
+            docs.append({"text": site_reader.collect(url)[:6000], "url": url})
+        except timetable.TimetableError:
+            pass
+    if kakao_key():
+        try:
+            docs += find_open.about(store, api_clients.KakaoLocalClient(kakao_key()).search_docs(f"{name} 예약 오픈 시간 며칠 전"))
+        except api_clients.KakaoApiError as exc:
+            print(f"[kakao] 웹 검색 실패: {str(exc)[:40]}")
+    found = None
+    if docs and (key := ai_key()):
+        found = find_open.find(store, docs, key, str(secrets.get("GEMINI_MODEL") or "") or None)
+    if len(cache) > 1000:
+        cache.clear()
+    cache[name] = (today, found)
+    return found
+
+
+def open_visits() -> dict[str, list[str]]:
+    """오픈 시간을 모르고 아직 찾아보지 않은 매장 {매장 id: [방문일]}."""
+    visits: dict[str, list[str]] = {}
+    for plan in (ss.result or {}).get("plans") or []:
+        for it in plan.get("open_timeline", []):
+            sid = theme_store(it["theme_id"], dataset)
+            if sid in stores_by_id and sid not in ss.open_found and it.get("rule_unknown") and it["theme_id"] not in plan.get("_live", ()):
+                visits.setdefault(sid, []).append(it["visit_date"])
+    return dict(list(visits.items())[:MAX_OPEN])
+
+
+def open_now() -> None:
+    """플랜에 들어간 매장의 예약 오픈 시간을 찾아본다. 찾은 것만 알려 주고, 못 찾으면 조용히 넘어간다."""
+    visits = open_visits()
+    for sid in visits:
+        try:
+            ss.open_found = {**ss.open_found, sid: search_open(stores_by_id[sid])}
+        except Exception as exc:  # noqa: BLE001 - 플랜은 이미 보여 주었으니 못 찾아도 넘어간다
+            print(f"[app] 예약 오픈 시간 찾기 실패: {type(exc).__name__}")
+            ss.open_found = {**ss.open_found, sid: None}
+    lines = [f"• {stores_by_id[sid]['name']}: " + ", ".join(open_text(ss.open_found[sid], d) for d in sorted(set(visits[sid]))) for sid in visits if ss.open_found.get(sid)]
+    if lines:
+        say("assistant", "\n".join(["⏰ 예약 오픈 시간을 찾았어요. 바뀌었을 수 있으니 매장에서 한 번 더 확인해 주세요.", *lines]))
+
+
+LATE_JOBS = ("explain", "opening")   # 플랜을 먼저 보여 준 뒤에 하는 일
+
+
 def run_job() -> None:
     """말풍선을 먼저 그린 다음 실행에서 할 일을 한다. 중간에 끊기면 한 번만 다시 한다."""
     job = ss.job
     job["tries"] = job.get("tries", 0) + 1
-    ss.job = None if job["kind"] == "explain" else job   # 비교하는 말은 끊기면 다시 하지 않는다
+    ss.job = None if job["kind"] in LATE_JOBS else job   # 플랜 뒤에 붙이는 말은 끊기면 다시 하지 않는다
     if job["tries"] > 2:
         ss.job = None
         say("assistant", "⚠️ 요청을 끝까지 처리하지 못했습니다. 다시 보내 주세요.")
@@ -1256,6 +1343,8 @@ def run_job() -> None:
         note_missing()
     elif job["kind"] == "plan":
         plan_now()
+    elif job["kind"] == "opening":
+        open_now()
     else:
         explain_now()
     if ss.job is job:
@@ -1371,7 +1460,7 @@ def show_bubble(role: str, text: str) -> None:
         st.markdown(f'<div class="es-msg bot" role="note" aria-label="도우미 말"><span class="face">🤖</span><div class="bubble">{body}</div></div>', unsafe_allow_html=True)
 
 
-JOB_TEXT = {"message": "💭 읽고 있어요…", "plan": "🧩 시간표를 확인하고 일정을 맞추고 있어요…", "explain": "💭 플랜을 비교하고 있어요…"}
+JOB_TEXT = {"message": "💭 읽고 있어요…", "plan": "🧩 시간표를 확인하고 일정을 맞추고 있어요…", "explain": "💭 플랜을 비교하고 있어요…", "opening": "⏰ 예약 오픈 시간을 찾아보고 있어요…"}
 
 
 def toggle_detail(i: int) -> None:
@@ -1427,6 +1516,12 @@ def sheet_panel() -> None:
         # 지역마다 다른 칸을 써야 앞 지역에서 고른 매장이 새 매장 이름으로 남지 않는다
         picked = st.selectbox(f"🏠 어느 매장인가요? ({region} {len(labels)}곳)", list(labels), index=index, placeholder="매장 이름이나 동네로 검색하세요. 없으면 새로 적어 주세요", accept_new_options=True, key=f"sheet_store_{no}_{region}")
         name = re.sub(r"\s+", " ", str(picked or "")).strip()[:60]
+        if name and picked not in labels:   # '플러스'까지만 적고 엔터를 누르면 새 매장이 되어 버리므로, 비슷한 매장이 있으면 먼저 묻는다
+            near = [x for x in labels if timetable._norm(name) and timetable._norm(name) in timetable._norm(x)][:8]
+            if near:
+                brand_new = f"🆕 '{name}' 새 매장으로 넣기"
+                answer = st.radio("혹시 이 매장인가요?", [*near, brand_new], index=0 if len(near) == 1 else None, key=f"sheet_near_{no}_{region}_{name}")
+                picked, name = (picked, name) if answer == brand_new else (answer, answer or "")
         if name and picked not in labels:
             st.caption(f"🆕 처음 보는 매장이에요. {region} 매장으로 이번 일정에만 씁니다.")
         files = st.file_uploader(f"📷 시간표 화면 캡처 (매장마다 {MAX_SHOTS}장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"sheet_files_{no}") if has_ai_key() else []
@@ -1438,7 +1533,7 @@ def sheet_panel() -> None:
             with st.spinner("🔎 시간표를 읽는 중입니다"):
                 rows, closed, problem = read_files((files or [])[:MAX_SHOTS], text)
             if rows:
-                note = f"테마 {len(rows)}개를 읽었어요. 맞는지 확인해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐어요." if closed else "") + (f" {problem}" if problem else "")
+                note = f"테마 {len(rows)}개를 읽었어요. 맞는지 확인해 주세요." + (f" 마감으로 표시된 시각 {closed}개도 시간표로 넣었어요." if closed else "") + (f" {problem}" if problem else "")
                 ss.sheet = {"store_id": labels.get(picked), "name": stores_by_id[labels[picked]]["name"] if picked in labels else name, "region": region, "rows": rows, "note": note}
                 st.rerun()
             st.warning(problem or "시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 캡처하거나 글로 적어 주세요.")
@@ -1524,7 +1619,7 @@ def chat_view() -> None:
             show_bubble(m["role"], m["text"])
     if ss.job:
         show_bubble("assistant", JOB_TEXT[ss.job["kind"]])
-        if ss.job["kind"] != "explain":
+        if ss.job["kind"] not in LATE_JOBS:
             run_job()
     condition_card()
     plans = (ss.result or {}).get("plans") or []

@@ -823,6 +823,14 @@ def test_chat_plans_with_given_timetable(monkeypatch: pytest.MonkeyPatch):
     assert [t["theme_name"] if "theme_name" in t else t["name"] for t in day["themes"]] == ["없던테마"] and day["themes"][0]["start"] in ("14:00", "17:30")
 
 
+def test_half_typed_name_is_matched_to_a_registered_store(monkeypatch: pytest.MonkeyPatch):
+    from streamlit.testing.v1 import element_tree
+
+    monkeypatch.setattr(element_tree.Selectbox, "_widget_state", property(lambda self: element_tree.WidgetState(id=self.id, **({"string_value": str(self.value)} if self.value is not None else {}))))
+    at = give_sheet(run(AppTest.from_file(APP, default_timeout=60)), "대구", "플러스", SHEET)
+    assert at.session_state["sheet"]["store_id"] == "plus_escape" and at.session_state["sheet"]["name"] == "플러스이스케이프"
+
+
 def test_missing_theme_asks_for_its_timetable():
     at = start("당일치기")
     ask(at, "플러스이스케이프 없던테마 하고 싶어", confirm=False)
@@ -846,6 +854,44 @@ def test_given_timetable_beats_another_days_timetable():
     at.button(key="run_btn").click()
     run(at)
     assert "09:10" in json.dumps(at.session_state["result"]["plans"][0], ensure_ascii=False, default=str)
+
+
+def test_closed_times_in_a_capture_are_kept(monkeypatch: pytest.MonkeyPatch):
+    """예약이 열리기 전에는 다른 날 화면을 캡처하므로 마감된 시각도 시간표로 쓴다."""
+    from ai import read_photo
+
+    monkeypatch.setattr(read_photo, "read", lambda data, key, model=None: [{"name": "접견", "duration_min": 60, "genre": None, "times": ["13:00"], "closed": ["10:30", "11:45"]}])
+    at = start("당일치기", GEMINI_API_KEY="fake")
+    at.session_state["sheet_region_0"] = "대구"
+    run(at)
+    at.session_state["sheet_store_0_대구"] = "플러스이스케이프 · 대구 > 동구"
+    run(at)
+    at.file_uploader(key="sheet_files_0").upload("cap.png", b"x", "image/png")
+    run(at)
+    at.button(key="sheet_read").click()
+    run(at)
+    assert at.text_input(key="sheet_times_0_0").value == "10:30, 11:45, 13:00" and any("마감으로 표시된 시각 2개도" in x.value for x in at.success)
+
+
+@pytest.mark.parametrize("rule", [{"days_before": 7, "time": "21:00", "url": "https://shop.example/guide"}, None])
+def test_booking_open_time_is_told_only_when_found(rule, monkeypatch: pytest.MonkeyPatch):
+    from ai import agent, client, find_open, read_site
+
+    monkeypatch.setattr(client, "generate_json", lambda *a, **k: {})
+    monkeypatch.setattr(agent, "respond", lambda *a, **k: "")
+    monkeypatch.setattr(read_site, "collect", lambda url, get=None: "예약은 7일 전 21:00에 열립니다")
+    monkeypatch.setattr(find_open, "find", lambda store, docs, key, model=None: rule)
+    at = give_sheet(start("당일치기", GEMINI_API_KEY="fake"), "대구", "플러스이스케이프 · 대구 > 동구", "처음테마 60분 14:00")
+    take_sheet(at)
+    at.button(key="run_btn").click()
+    run(at)
+    told = [text for _, text in bubbles(at) if "예약 오픈 시간을 찾았어요" in text]
+    assert at.session_state["open_found"] == {"plus_escape": rule} and len(told) == (1 if rule else 0)
+    if rule:
+        assert "1/14(목) 21:00 오픈 (방문 7일 전)" in told[0]
+        at.button(key="detail_0").click()
+        run(at)
+        assert any("검색해서 찾은 오픈 시간" in m.value and "https://shop.example/guide" in m.value for m in at.markdown)
 
 
 def test_theme_without_timetable_is_asked_for(monkeypatch: pytest.MonkeyPatch):

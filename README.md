@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-229%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-249%20passed-brightgreen)
 
 ---
 
@@ -80,6 +80,7 @@
 | **운영진 테마 추가** | 공식 사이트 읽기 / 캡처 사진 / 글 붙여넣기 / 직접 입력. AI 가 읽은 값은 원문에 있는 것만 표에 채우고, 확인 후 저장 (`ai/read_site.py`). 네이버는 약관에 따라 자동으로 읽지 않음 |
 | **테마 검색** | 매장·테마·동네·장르 이름으로 찾기. 아직 읽지 않은 매장은 이용자가 누를 때만 조회 |
 | **📷 시간표 넣기** | 대화 화면에서 시간표 화면 캡처나 글을 주면 그 시간표로 일정을 계산. 등록되지 않은 매장도 됨. 읽은 값은 이용자가 확인하고 담아야 쓰임. 시간표가 없는 테마는 앱이 먼저 요청함 |
+| **예약 오픈 시간 찾기** | 플랜을 보여 준 뒤 매장 사이트와 카카오 웹 검색에서 "며칠 전 몇 시"를 찾아, 근거 문장이 있을 때만 출처와 함께 알려 줌. 날짜는 코드가 계산 (`ai/find_open.py`) |
 | **테마 한꺼번에 불러오기** | 공식 사이트가 저장된 매장을 차례로 열어 예약 시스템을 알아내고 테마를 넣음. 소요시간이 없으면 표에서 채움. 모르는 시스템은 AI 로 글을 읽어 운영진이 확인 |
 | **시간표 직접 입력** | 자동 조회가 안 되는 매장은 시간표를 적거나 시간표 화면 캡처를 올려 채움. AI 가 읽은 값은 확인하고 저장해야 쓰임 (`ai/read_photo.py`) |
 | **테마별 패기** | 일찍 끝낼 자신이 있는 테마에만 0~20분을 고름. 엔진에는 그만큼 줄인 소요시간을 넣고, 화면에는 원래 종료 시각과 실제로 일찍 끝내야 하는 시간을 표시 (`pace.py`) |
@@ -147,7 +148,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 229개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 249개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -350,7 +351,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-229 passed
+249 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -375,11 +376,12 @@ $ python tests/test_engine.py
 | `test_timetable_llm.py` (24) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
 | `test_pace.py` (11) | 고른 테마에만 패기 적용, 원래 종료 시각 표시, 매장을 옮길 때만 여유 적용, 날짜별 고른 분배, 이동수단 추천 |
 | `test_sinbi.py` (4) | 신비웹 예약 화면 세 가지 모양 읽기, 지점 고르기, 첫 화면에서 예약 화면 찾기 |
+| `test_find_open.py` (16) | 예약 오픈 시간 찾기: 원문에 없는 답 버리기, 다른 매장 글 빼기 |
 | `test_sites.py` (23) | 공식 사이트 찾기(제목으로 확인, 모음 사이트 제외, 같은 브랜드는 한 사이트), 적은 시간표 읽기, 네이버 자동 접속 차단, 원문에 없는 이름·시각 버리기 |
 | `test_regions.py` (6) | 분류 이름 변경·이동·삭제, 매장이 사라지지 않음 |
 | `test_ai_agent.py` (25) | 도구 5개 제한, 일정 밖 요청 거절, 확인 전 계산 차단, 호출 상한, 근거 없는 숫자 차단, 대화로 수정, 불가능할 때 대안 |
 | `test_ai_assistant.py` (50) | 가짜 AI 응답으로 정상·모호·없는 테마·잘못된 시각·자정 넘김·키 없음·API 오류·횟수 초과, 확인 전 미반영 |
-| `test_app_smoke.py` (38) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
+| `test_app_smoke.py` (42) | AppTest 로 첫 로드 · 예시 7테마 → 플랜 3개 · 조건 변경 후 재계산 · 제보 폼 → 임시 담기 → 승인 반영 |
 
 > 참고: 이 작업 환경의 시스템 Python 에는 `pytest`·`streamlit` 이 없어, `pip install --target` 으로 별도 폴더에 설치한 뒤
 > `PYTHONPATH=<그 폴더> python -m pytest -q` 로 실행했습니다. `python tests/test_engine.py` 는 아무 설치 없이도 실행됩니다.
