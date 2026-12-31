@@ -23,6 +23,7 @@ import engine
 import travel
 
 from . import client
+from . import parse_request as request
 from .parse_request import CANNOT, MAX_INPUT, OUT_OF_SCOPE, SCHEMA, build_prompt, has_changes, is_planning, validate, with_store
 
 MAX_HISTORY = 6
@@ -51,7 +52,7 @@ SYSTEM = """너는 방탈출 일정 앱의 도우미다. 이미 만든 일정을
 규칙
 - 쉬운 한국어 존댓말로 두세 문장만 답한다. 표, 목록, 링크, 제목은 쓰지 않는다. 도구 이름과 id 는 말하지 않는다.
 - 시간, 이동, 비용을 직접 계산하거나 지어내지 않는다. 현재 상태와 도구 결과에 적힌 값만 그 표기 그대로 쓴다.
-- 조건을 바꿔 달라고 하면 change_conditions 를 한 번 쓰고, 무엇을 바꿀지 말한 뒤 아래 카드에서 확인해 달라고 한다. 이미 바꿨다고 말하지 않는다.
+- 조건을 바꿔 달라고 하면 반드시 change_conditions 를 먼저 한 번 쓰고, 도구를 쓰지 않은 채 바꾸겠다고 말하지 않는다. 쓴 뒤에는 무엇을 바꿀지 말한 뒤 아래 카드에서 확인해 달라고 한다. 이미 바꿨다고 말하지 않는다.
 - "첫 번째 테마", "두 번째 테마"는 기준 플랜의 no 순서다. 테마를 뺄 때는 excluded_theme_ids 에 그 테마의 id 를 적는다.
 - 테마 이름은 상태에 적힌 대로 매장 이름을 괄호로 붙여 쓴다. 예: 잉카 (지구별방탈출 대구점)
 - "패기"는 그 테마를 일찍 끝낼 수 있다는 뜻이며 early_finish 에 테마마다 적는다. 어느 테마인지, 몇 분인지 모르면 묻는다. need_early 는 실제로 일찍 끝내야 하는 시간이다.
@@ -241,6 +242,8 @@ def respond(
     """
     prompt = build_chat_prompt(text[:MAX_INPUT], box.ctx, summary, history, base, box.pending)
     reply = client.run_tools(prompt, SYSTEM, TOOLS, box.execute, key, model, allow)
+    if not box.outputs and _PROMISE.search(reply) and "?" not in reply:   # 바꾸겠다고 말만 하고 도구를 쓰지 않았다
+        return _keep_promise(text, box, key, model, allow)
     if box.declined:
         done = box.draft is not box.pending or any("plans" in o or "reason" in o for o in box.outputs)
         if not done and is_planning(text):   # 일정을 짜 달라는 말을 AI 가 잘못 거절했다
@@ -249,6 +252,23 @@ def respond(
             return OUT_OF_SCOPE
         return _answer(reply, prompt, box, summary, base, fallback) + f"\n🚫 일정 짜기 외의 요청은 {CANNOT}"
     return _answer(reply, prompt, box, summary, base, fallback)
+
+
+_PROMISE = re.compile(r"바꾸|바꿀|바꿨|변경|조정|설정|반영|추가|넣을|넣었|뺄게|뺐|빼겠|제외|카드|확인해")
+
+
+def _keep_promise(text: str, box: Toolbox, key: str, model: str | None, allow: Callable[[], bool]) -> str:
+    """요청에서 조건만 다시 읽어 실제 변경안을 만든다. 못 만들면 바꿨다고 하지 않는다."""
+    if allow():
+        ctx = request.preview(box.ctx, box.pending) if box.pending else box.ctx
+        draft = validate(client.generate_json(build_prompt(text, ctx), request.SYSTEM, SCHEMA, key, model), ctx)
+        box.notes = draft["questions"] + draft["rejected"]
+        if has_changes(draft):
+            box.draft = request.merge(box.pending, draft, box.ctx["cart"], [d["date"] for d in box.ctx["trip"] or []]) if box.pending else draft
+            return "바꿀 조건을 아래 카드에 정리했어요. 맞는지 확인해 주세요."
+        if draft["questions"]:
+            return "\n".join(f"❓ {q}" for q in draft["questions"])
+    return "무엇을 바꿀지 정확히 읽지 못했어요. '둘째 날 오후 3시부터'처럼 다시 말씀해 주세요."
 
 
 _LETTERS = {"에이": "A", "비": "B", "씨": "C", "시": "C", "디": "D", "이": "E"}

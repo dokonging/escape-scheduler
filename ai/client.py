@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import contextmanager
 from datetime import date
 from typing import Any, Callable, Iterator
@@ -18,6 +19,7 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 TIMEOUT_S = 15
 MAX_OUTPUT_TOKENS = 2048
 PHOTO_TIMEOUT_S, PHOTO_TOKENS = 40, 6000   # 사진은 읽는 데 오래 걸리고 답도 길다
+RETRY_S = 1.0
 MAX_STEPS = 4        # 메시지 하나에 AI 를 부르는 최대 횟수
 MAX_TOOL_CALLS = 6   # 메시지 하나에 도구를 쓰는 최대 횟수
 
@@ -83,8 +85,19 @@ def _session(key: str, timeout_s: int = TIMEOUT_S) -> Iterator[Any]:
         raise AIError("server", "AI 서버에 연결하지 못했습니다.") from None
 
 
-def generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None, long: bool = False) -> dict[str, Any]:
-    """Gemini 에 물어보고 JSON(dict)으로 받는다. 실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진, ``long`` 은 답이 긴 일."""
+def generate_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Gemini 에 물어보고 JSON(dict)으로 받는다. 서버 오류는 잠깐인 경우가 많아 한 번만 다시 해 본다. 인자는 _generate_json 과 같다."""
+    try:
+        return _generate_json(*args, **kwargs)
+    except AIError as exc:
+        if exc.kind != "server":
+            raise
+        time.sleep(RETRY_S)
+        return _generate_json(*args, **kwargs)
+
+
+def _generate_json(prompt: str, system: str, schema: dict[str, Any], key: str, model: str | None = None, image: bytes | None = None, long: bool = False) -> dict[str, Any]:
+    """실패하면 이유를 담은 AIError 를 낸다. ``image`` 는 JPEG 사진, ``long`` 은 답이 긴 일."""
     long = long or bool(image)
     with _session(key, PHOTO_TIMEOUT_S if long else TIMEOUT_S) as client:
         from google.genai import types

@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.36%2B-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-270%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-280%20passed-brightgreen)
 
 ---
 
@@ -100,7 +100,7 @@ escape-scheduler/
 ├── engine.py                     # ★ 핵심 스케줄링 엔진 (UI 코드 0줄, 순수 Python)
 ├── pace.py                       # 일정 스타일 기준 · 테마별 패기
 ├── regions.py                    # 매장 분류(큰 분류 > 세부 지역) 편집 계산
-├── evals/cases.json              # AI 평가 30문장과 정답
+├── evals/                        # AI 평가 문장과 정답(cases.json), 측정 기록(results/)
 ├── sinbi.py                      # 신비웹 예약 화면 읽기
 ├── sites.py                      # 공식 사이트 찾기
 ├── travel.py                     # 이동수단 추천 · 매장을 옮길 때의 여유
@@ -149,7 +149,7 @@ streamlit run app.py
 ### 테스트 실행
 
 ```bash
-pytest -q                                   # 270개 테스트 (streamlit 설치 시 AppTest 포함)
+pytest -q                                   # 280개 테스트 (streamlit 설치 시 AppTest 포함)
 python tests/test_engine.py                 # pytest 없이 엔진 테스트만 간단히 실행 (15/15)
 python -m py_compile engine.py storage.py api_clients.py app.py
 ```
@@ -352,7 +352,7 @@ RLS: anon 은 `themes`(approved) 읽기 · `submissions` pending 등록·읽기 
 
 ```
 $ pytest -q
-270 passed
+280 passed
 
 $ python tests/test_engine.py
 15/15 passed
@@ -377,7 +377,7 @@ $ python tests/test_engine.py
 | `test_timetable_llm.py` (24) | 날짜 대조·같은 요일 대체 · 위험 URL 차단 · robots.txt · 날짜별 시간표 |
 | `test_pace.py` (11) | 고른 테마에만 패기 적용, 원래 종료 시각 표시, 매장을 옮길 때만 여유 적용, 날짜별 고른 분배, 이동수단 추천 |
 | `test_sinbi.py` (4) | 신비웹 예약 화면 세 가지 모양 읽기, 지점 고르기, 첫 화면에서 예약 화면 찾기 |
-| `test_evaluate.py` (6) | 채점기: 정답은 통과하고 빈 답은 모두 틀림, 말하지 않은 변경은 오답, 토큰·비용 계산 |
+| `test_evaluate.py` (16) | 채점기: 정답은 통과하고 빈 답은 모두 틀림, 말하지 않은 변경은 오답, 토큰·비용 계산 |
 | `test_find_open.py` (16) | 예약 오픈 시간 찾기: 원문에 없는 답 버리기, 다른 매장 글 빼기 |
 | `test_sites.py` (23) | 공식 사이트 찾기(제목으로 확인, 모음 사이트 제외, 같은 브랜드는 한 사이트), 적은 시간표 읽기, 네이버 자동 접속 차단, 원문에 없는 이름·시각 버리기 |
 | `test_regions.py` (6) | 분류 이름 변경·이동·삭제, 매장이 사라지지 않음 |
@@ -415,17 +415,29 @@ $ python tests/test_engine.py
 
 ### AI 평가 (`ai/evaluate.py`, `evals/cases.json`)
 
-요청 30문장(쉬움 7, 복합 6, 모호 5, 못 하는 일 4, 규칙 무시 2, 없는 테마 1, 고치기 5)에 정답 조건을 붙이고, 앱이 실제로 쓰는 길을 그대로 불러 코드로 채점합니다.
+요청 40문장에 정답 조건을 붙였습니다. 30문장(쉬움 7, 복합 6, 모호 5, 못 하는 일 4, 규칙 무시 2, 없는 테마 1, 고치기 5)으로 앱을 고치고, **새 문장 10개는 고칠 때 쓰지 않고** 시험 문제에만 맞춘 것이 아닌지 확인합니다. 앱이 실제로 쓰는 길을 그대로 불러 코드로 채점합니다.
 문장 하나에서 항목(날짜, 시간대, 테마, 인원·이동·스타일, 되묻기, 못 하는 일 안내)이 모두 맞아야 맞힌 것으로 셉니다. 말하지 않은 조건을 바꿔도 틀린 것입니다.
 
-| | 문장 전체 정답 |
+| | 연습 30문장 | 새 문장 10개 | 응답시간 중간값 |
+| --- | --- | --- | --- |
+| 규칙만 (AI 없음) | 53% (16/30) | 70% (7/10) | - |
+| AI, 고치기 전 (2026-12-31) | 76% (22/29) | 재지 않음 | 1.3초 |
+| AI, 고친 뒤 | 측정 예정 | 측정 예정 | |
+
+29문장인 이유는 한 문장이 구글 서버 오류로 답을 받지 못했기 때문입니다. 원본은 `evals/results/` 에 있습니다.
+
+첫 평가에서 찾은 문제와 고친 방법:
+
+| 틀린 이유 | 고친 방법 |
 | --- | --- |
-| 규칙만 (AI 없음) | 53% (16/30) |
-| AI | 아직 재지 않음. 관리자 화면의 🧪 AI 평가에서 측정 |
+| 글에 적힌 날짜를 빠뜨림 (3건) | 날짜가 하나 또렷하게 적혀 있으면 코드가 채움 |
+| 바꾸겠다고 말만 하고 변경안을 만들지 않음 (2건) | 말뿐인 답을 코드가 알아채고 요청을 다시 읽음. 못 읽으면 바꿨다고 하지 않음 |
+| 담아 둔 테마 말고 다른 테마를 더함 (1건) | 말하지 않은 테마는 코드가 뺌 |
+| 묻지 않아도 되는 시작 시각을 물음 (1건) | 지시문 수정 |
 
 - 관리자 화면에서 회차별 정확도, 응답시간, 호출 수, 토큰, 비용을 나란히 비교합니다.
 - 비용은 유료 등급 요금(100만 토큰당 입력 $0.30, 출력 $2.50, 2026-12-31 확인)으로 환산한 값입니다. 무료 등급에서는 0원입니다.
-- 한계: 30문장은 적은 수이고 직접 만든 문장입니다. 이 문장에 맞춰 고치면 점수가 실제보다 높게 나올 수 있어, 새 문장으로 다시 확인해야 합니다. AI 답은 매번 조금씩 달라질 수 있습니다.
+- 한계: 40문장은 적은 수이고 직접 만든 문장입니다. AI 답은 매번 조금씩 달라질 수 있습니다.
 
 ### 한계와 다음 단계
 

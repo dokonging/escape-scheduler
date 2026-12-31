@@ -1,6 +1,6 @@
 """ai/evaluate.py — AI 가 요청을 얼마나 잘 알아듣는지 채점한다.
 
-evals/cases.json 의 30문장마다 정답 조건이 있다. 앱이 실제로 쓰는 길(첫 요청은 parse_request, 일정이 있으면 agent)을 그대로 부르고,
+evals/cases.json 의 문장마다 정답 조건이 있다. 30문장으로 고치고, "new" 표시가 있는 10문장은 고칠 때 보지 않고 확인에만 쓴다. 앱이 실제로 쓰는 길(첫 요청은 parse_request, 일정이 있으면 agent)을 그대로 부르고,
 확인 카드에 뜰 변경안을 정답과 비교한다. 날짜와 테마 목록을 고정해 두어 언제 돌려도 같은 문제가 된다.
 
 항목마다 "정답에 있거나 결과에 나온 것"만 센다. 말하지 않은 조건을 바꾸면 그 항목은 틀린 것이다.
@@ -62,7 +62,7 @@ def answer(case: dict[str, Any], data: dict[str, Any], key: str, model: str | No
         notes = " ".join(box.notes)
         draft = box.draft or parse_request.empty_draft()
         asked = bool(draft["questions"]) or ("?" in reply and not parse_request.has_changes(draft))
-        return {"draft": draft, "ask": asked, "refuse": parse_request.CANNOT in reply, "missing": bool(parse_request.missing_themes(notes)), "error": None}
+        return {"draft": draft, "ask": asked, "refuse": parse_request.CANNOT in reply, "reply": reply, "missing": bool(parse_request.missing_themes(notes)), "error": None}
     error = None
     if key and not allow():
         key, error = "", "limit"
@@ -108,7 +108,7 @@ def describe(got: dict[str, Any]) -> str:
     """틀린 답을 살펴볼 때 쓰는 짧은 기록."""
     d = got["draft"]
     parts = {k: d[k] for k in ("trip_dates", "days", "options", "style", "add", "remove", "pins", "paces", "questions", "rejected", "unsupported") if d.get(k)}
-    return json.dumps(parts, ensure_ascii=False)[:600]
+    return (f"답: {got['reply']}\n" if got.get("reply") else "") + json.dumps(parts, ensure_ascii=False)[:600]
 
 
 def run_case(case: dict[str, Any], data: dict[str, Any], key: str = "", model: str | None = None, allow: Callable[[], bool] = lambda: True) -> dict[str, Any]:
@@ -117,7 +117,7 @@ def run_case(case: dict[str, Any], data: dict[str, Any], key: str = "", model: s
         got = answer(case, data, key, model, allow)
         seconds = time.perf_counter() - begin
     items = grade(case, got)
-    return {"id": case["id"], "kind": case["kind"], "ok": all(items.values()) and not (key and got["error"]), "items": items, "error": got["error"] if key else None, "seconds": round(seconds, 2), "calls": used["calls"], "input": used["input"], "output": used["output"], "got": describe(got)}
+    return {"id": case["id"], "new": bool(case.get("new")), "kind": case["kind"], "ok": all(items.values()) and not (key and got["error"]), "items": items, "error": got["error"] if key else None, "seconds": round(seconds, 2), "calls": used["calls"], "input": used["input"], "output": used["output"], "got": describe(got)}
 
 
 def baseline(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -132,17 +132,19 @@ def median(values: Sequence[float]) -> float:
 
 def report(rows: Sequence[dict[str, Any]], model: str = "") -> dict[str, Any]:
     """한 번 돌린 결과의 요약. AI 오류로 답을 못 받은 문장은 정확도에서 빼고 따로 센다."""
-    done = [r for r in rows if not r["error"]]
+    answered = [r for r in rows if not r["error"]]
+    done, fresh = [r for r in answered if not r.get("new")], [r for r in answered if r.get("new")]
     share = lambda good, total: {"right": good, "total": total}  # noqa: E731
     kinds = list(dict.fromkeys(r["kind"] for r in rows))
     price = PRICE.get(model)
     cost = sum(r["input"] * price[0] + r["output"] * price[1] for r in rows) / 1e6 if price else None
     return {
         "all": share(sum(r["ok"] for r in done), len(done)),
+        "new": share(sum(r["ok"] for r in fresh), len(fresh)),
         "items": {k: share(sum(r["items"][k] for r in done if k in r["items"]), sum(k in r["items"] for r in done)) for k in ITEMS},
         "kinds": {k: share(sum(r["ok"] for r in done if r["kind"] == k), sum(r["kind"] == k for r in done)) for k in kinds},
-        "errors": len(rows) - len(done),
-        "seconds": {"median": round(median([r["seconds"] for r in done]), 2), "max": round(max((r["seconds"] for r in done), default=0), 2)},
+        "errors": len(rows) - len(answered),
+        "seconds": {"median": round(median([r["seconds"] for r in answered]), 2), "max": round(max((r["seconds"] for r in answered), default=0), 2)},
         "calls": sum(r["calls"] for r in rows), "input": sum(r["input"] for r in rows), "output": sum(r["output"] for r in rows),
         "usd": round(cost, 6) if cost is not None else None,
     }
