@@ -28,9 +28,15 @@ def test_rename_move_and_delete():
     assert changes == {"a": {"region": "경상", "area": "대구"}} and tree["경상"] == ["대구"]
     kept = {k: v for k, v in same.items() if k != ("대구", "동성로")}
     tree, changes, lost = regions.regroup(STORES, kept)
-    assert changes == {"a": {"region": "대구", "area": ""}} and lost == ["가"]          # 큰 분류가 남아 있으면 그 안에 둔다
+    assert changes == {"a": {"region": "대구", "area": "기타"}} and lost == ["가"]          # 큰 분류가 남아 있으면 그 안에 둔다
     tree, changes, lost = regions.regroup(STORES, {k: v for k, v in same.items() if k[0] != "대구"})
     assert {k: v["region"] for k, v in changes.items()} == {"a": "기타", "b": "기타"} and "기타" in tree and "대구" not in tree
+
+
+def test_rest_means_everything_without_a_named_area():
+    tree = {"서울": ["홍대"], "전라": []}
+    assert regions.classify({"region": "서울", "area": None}, tree) == regions.classify({"region": "서울", "area": "(기타)"}, tree) == ("서울", "기타")
+    assert regions.classify({"region": "전라"}, tree) == ("전라", "") and regions.classify({"region": "서울", "area": "홍대"}, tree) == ("서울", "홍대")
 
 
 def test_city_is_found_under_a_wider_class():

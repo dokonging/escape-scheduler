@@ -383,8 +383,33 @@ def read_times(text: str) -> tuple[list[str], list[str]]:
     return sorted(found), [x for x in re.split(r"[\s,/·~]+", left) if x]
 
 
+def read_lines(text: str) -> list[dict[str, Any]] | None:
+    """'접견 75분 10:30, 12:00' 처럼 적은 시간표를 AI 없이 읽는다. 이 모양이 아니면 None."""
+    rows: list[dict[str, Any]] = []
+    for line in str(text or "").splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+        minutes = next((m for m in re.finditer(r"(?<!\d)(\d{2,3})\s?분", line) if not line[: m.start()].rstrip().endswith("시")), None)
+        body = line[: minutes.start()] + "|" + line[minutes.end():] if minutes else line
+        begin = re.search(r"\||(?:오전|오후|밤)?\s?(?<!\d)\d{1,2}\s?(?::\s?[0-5]\d|시(?![가-힣]))", body)
+        name = (body[: begin.start()] if begin else body).strip(" :·-,()[]")
+        times, bad = read_times(re.sub(r"[|()\[\]·]|[:-]+(?!\d)", " ", body[begin.start():])) if begin else ([], [])
+        if bad or (minutes and not 10 <= int(minutes.group(1)) <= 300):
+            return None
+        if name:
+            rows.append({"name": name[:60], "duration_min": None, "genre": None, "times": []})
+        if not rows:
+            return None
+        rows[-1]["duration_min"] = int(minutes.group(1)) if minutes else rows[-1]["duration_min"]
+        rows[-1]["times"] = sorted({*rows[-1]["times"], *times})
+    return rows if rows and all(r["times"] for r in rows) else None
+
+
 def apply_manual(store: dict[str, Any], themes: list[dict[str, Any]], manual: dict[str, dict[str, Any]], days: list[str]) -> list[dict[str, Any]]:
-    """직접 입력한 시간표를 입힌다. 예약 페이지에서 읽은 날은 그대로 두고, 읽지 못한 날에만 쓴다.
+    """직접 입력한 시간표를 입힌다. 그날의 예약 현황을 직접 읽은 날은 그대로 두고, 나머지 날에 쓴다.
+
+    다른 날의 시간표를 빌려 온 날(reference)은 이용자가 준 시간표가 더 정확하다고 본다.
 
     ``manual``: {테마 id: {"name", "duration_min", "genre", "times": {"*" 또는 날짜: [시각]}}}
     """
@@ -392,7 +417,7 @@ def apply_manual(store: dict[str, Any], themes: list[dict[str, Any]], manual: di
     for tid, m in manual.items():
         theme = out.setdefault(tid, {**blank_theme(store, m["name"]), "id": tid})
         by_date, source = dict(theme.get("time_slots_by_date") or {}), dict(theme.get("slot_source") or {})
-        read = any((source.get(d) or {}).get("kind") in ("live", "reference", "closed") for d in days)
+        read = any((source.get(d) or {}).get("kind") in ("live", "closed") for d in days)
         if not read:
             theme["duration_min"] = m["duration_min"]
             theme["genre"] = m.get("genre") or theme.get("genre")
@@ -404,7 +429,7 @@ def apply_manual(store: dict[str, Any], themes: list[dict[str, Any]], manual: di
                 else:
                     source.setdefault(d, {"kind": "saved" if theme.get("time_slots") else "none"})
                     by_date.setdefault(d, list(theme.get("time_slots") or []))
-            elif (source.get(d) or {}).get("kind") not in ("live", "reference", "closed"):
+            elif (source.get(d) or {}).get("kind") not in ("live", "closed"):
                 by_date[d], source[d] = list(times), {"kind": "manual"}
         every = sorted({t for v in m["times"].values() for t in v})
         theme.update(time_slots_by_date=by_date, slot_source=source, time_slots=theme.get("time_slots") or every)

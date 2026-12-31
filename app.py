@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 import hmac
 import html
 import importlib
@@ -83,7 +82,8 @@ VIEWS = ("chat", "trip", "pick", "admin")
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
 MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
-MAX_PHOTOS, MAX_MANUAL = 5, 10
+MAX_PHOTOS, MAX_MANUAL, MAX_SHEET = 10, 10, 2000
+REST = region_tools.NONE   # 정해 둔 세부 지역에 들지 않는 나머지
 OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "auto", "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
 OPT_WIDGETS = {"players": "opt_players", "mode": "opt_mode", "prefer_same_store": "opt_same_store", "max_plans": "opt_max_plans"}
@@ -327,6 +327,9 @@ def init_state() -> None:
     ss.setdefault("trip_busy", {})     # 날짜 화면에서 고치는 중인 비울 시간 {일차 번호: [[시작 분, 끝 분]]}
     ss.setdefault("manual", {})        # 직접 입력한 시간표 {매장 id: {테마 id: {...}}} (timetable.apply_manual 참고)
     ss.setdefault("manual_rows", {})   # 입력칸에 채울 값 {매장 id: [{"name","duration_min","genre","times"}]}
+    ss.setdefault("need_sheet", [])    # 시간표가 없어 이용자에게 받아야 하는 테마 [{"store_id" 또는 None, "name"}]
+    ss.setdefault("sheet", None)       # 대화에서 읽은 시간표(확인 전) {"store_id"/"name"/"region", "rows", "note"}
+    ss.setdefault("sheet_no", 0)
     ss.setdefault("known_themes", {})  # 대화에 나온 매장에서 불러온 테마 {id: {"store_id","name","genre","min"}}
     ss.setdefault("pending_texts", []) # 아직 반영되지 않은 요청들(되물음에 이어서 답할 때 함께 읽는다)
     ss.setdefault("cart", {})          # theme_id -> {"store_id", "name", "day": 일차 또는 None, "pace": 패기(분)}
@@ -664,25 +667,37 @@ def rows_for(sid: str, themes: list[dict]) -> list[dict]:
     return list(rows.values())
 
 
-def read_photos(sid: str, files: list) -> None:
+def read_files(files: list, text: str = "") -> tuple[list[dict], int, str | None]:
+    """캡처 사진과 글에서 시간표를 읽는다. (테마들, 마감이라 뺀 시각 수, 문제). 간단히 적은 글은 AI 없이 읽는다."""
     rows, closed = [], 0
-    for file in files:
+    jobs: list = list(files)
+    if text.strip():
+        plain_rows = timetable.read_lines(text)
+        rows += plain_rows or []
+        jobs += [] if plain_rows else [text]
+    for item in jobs:
         used = ss.counts.get("photo", 0)
         if used >= MAX_PHOTOS:
-            ss.manual_note = (sid, "warning", f"사진은 이번 접속에서 {MAX_PHOTOS}장까지 읽을 수 있습니다.")
-            break
+            return rows, closed, f"사진과 글은 이번 접속에서 {MAX_PHOTOS}번까지 읽을 수 있습니다."
         key = ai_key()
         if not key:
-            ss.manual_note = (sid, "warning", "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다. 직접 입력해 주세요.")
-            break
+            return rows, closed, "오늘 앱 전체의 AI 사용 횟수를 다 썼습니다. 직접 입력해 주세요." if has_ai_key() else "글을 읽지 못했습니다. 한 줄에 한 테마씩 '접견 75분 10:30, 12:00'처럼 적어 주세요."
         ss.counts = {**ss.counts, "photo": used + 1}
+        model = str(secrets.get("GEMINI_MODEL") or "") or None
         try:
-            found = read_photo.read(file.getvalue(), key, str(secrets.get("GEMINI_MODEL") or "") or None)
+            found = site_reader.read_text(item, key, model) if isinstance(item, str) else read_photo.read(item.getvalue(), key, model)
         except ai_client.AIError as exc:
-            ss.manual_note = (sid, "warning", str(exc))
-            break
+            return rows, closed, str(exc)
         rows += found
-        closed += sum(len(r["closed"]) for r in found)
+        closed += sum(len(r.get("closed") or []) for r in found)
+    return rows, closed, None
+
+
+def read_photos(sid: str, files: list) -> None:
+    rows, closed, problem = read_files(files)
+    if problem:
+        ss.manual_note = (sid, "warning", problem)
+    else:
         ss.manual_note = (sid, "success", f"📷 테마 {len(rows)}개를 읽었습니다. 틀린 곳이 없는지 확인하고 저장해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐습니다." if closed else "")) if rows else (sid, "warning", "사진에서 시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 찍어 주세요.")
     if rows:
         ss.manual_rows = {**ss.manual_rows, sid: rows}
@@ -817,7 +832,7 @@ def load_mentioned(text: str) -> None:
     for x in dataset.get("stores", []):
         if (x.get("sync") or {}).get("kind") != "eve" or x["id"] in seen or saved_themes(x["id"]):
             continue
-        area = str(x.get("area") or "")
+        area = region_tools.plain_area(x.get("area")).replace(REST, "")
         for rank, words in enumerate(([x.get("name")], [area], area.split(), [x.get("region")])):   # '대구 동성로'는 '동성로'나 '대구'로도 찾는다
             if any(len(norm(w)) >= 2 and norm(w) in flat for w in words):
                 hits.setdefault(rank, []).append(x["id"])
@@ -1236,6 +1251,7 @@ def run_job() -> None:
         say("assistant", "⚠️ 요청을 끝까지 처리하지 못했습니다. 다시 보내 주세요.")
     elif job["kind"] == "message":
         send_message(job["text"])
+        note_missing()
     elif job["kind"] == "plan":
         plan_now()
     else:
@@ -1323,6 +1339,19 @@ def send_message(text: str) -> None:
     say("assistant", read_request(text))
 
 
+def want_sheet(need: list[dict]) -> None:
+    """시간표를 받아야 하는 테마를 정한다. 바뀌면 입력칸을 새로 만들어 매장을 미리 골라 둔다."""
+    if need != ss.need_sheet:
+        ss.need_sheet, ss.sheet, ss.sheet_no = need, None, ss.sheet_no + 1
+
+
+def note_missing() -> None:
+    """방금 답에서 찾지 못했다고 한 테마는 시간표를 받을 준비를 한다."""
+    names = ai_request.missing_themes(ss.chat[-1]["text"]) if ss.chat else []
+    if names:
+        want_sheet([{"store_id": None, "name": n} for n in names])
+
+
 GREETING = (
     "안녕하세요! 방탈출 연방 시간표를 짜 드리는 AI 비서예요.\n"
     "날짜와 시간, 하고 싶은 테마명을 말씀해 주시면 이동시간까지 맞춰 시간표를 짜 드릴게요.\n"
@@ -1365,6 +1394,119 @@ def plan_bubbles(m: dict) -> None:
                 render_plan(plans[i], dataset)
 
 
+SHEET_ASK = "아래 '📷 시간표 넣기'에 예약 화면 캡처나 시간표를 넣어 주시면 그대로 짜 드려요."
+PHOTO_CAPTION = "🔒 사진과 글은 Google AI로 전송됩니다. 이름이나 전화번호가 보이면 가리고 올려 주세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다."
+
+
+def sheet_dates() -> list[str]:
+    return (ss.draft or {}).get("trip_dates") or ([d["date"] for d in ss.trip["days"]] if ss.trip else [])
+
+
+def sheet_panel() -> None:
+    """이용자가 준 캡처나 글로 테마와 시간표를 만들어 담는다. 매장 고르기 → 읽기 → 확인하고 담기."""
+    need = [n for n in ss.need_sheet if n["name"]]
+    with st.expander("📷 시간표 넣기 · 캡처나 글 그대로 일정 짜기", expanded=bool(need or ss.sheet)):
+        if ss.sheet:
+            sheet_check(need)
+            return
+        if need:
+            st.info("📷 시간표가 필요한 테마: " + ", ".join(plain(n["name"]) for n in need))
+        else:
+            st.caption("하고 싶은 테마의 예약 화면을 캡처해서 올리거나 시간표를 적어 주세요. 매장마다 한 번씩 넣으면 됩니다.")
+        no = ss.sheet_no
+        labels = {f"{x['name']} · {x.get('region') or REST}": x["id"] for x in sorted(dataset.get("stores", []), key=lambda x: str(x.get("name")))}
+        first = next((i for i, sid in enumerate(labels.values()) if need and sid == need[0]["store_id"]), None)
+        picked = st.selectbox("🏠 어느 매장인가요?", list(labels), index=first, placeholder="매장 이름을 검색하거나 새로 적어 주세요", accept_new_options=True, key=f"sheet_store_{no}")
+        name, region = re.sub(r"\s+", " ", str(picked or "")).strip()[:60], None
+        if name and picked not in labels:
+            guess = guess_region(name)
+            region = st.selectbox("📍 처음 보는 매장이에요. 어느 지역인가요?", region_options, index=region_options.index(guess) if guess in region_options else None, placeholder="지역을 골라 주세요", key=f"sheet_region_{no}")
+        files = st.file_uploader("📷 예약 화면 캡처 (3장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"sheet_files_{no}") if has_ai_key() else []
+        text = st.text_area("✍️ 글로 적기", key=f"sheet_text_{no}", max_chars=MAX_SHEET, height=90, placeholder="접견 75분 10:30, 12:00, 13:30\n잉카 60분 11:00, 14:20")
+        if has_ai_key():
+            st.caption(PHOTO_CAPTION)
+        ready = bool(name and (picked in labels or region) and (files or text.strip()))
+        if st.button("🔎 시간표 읽기", type="primary", width="stretch", key="sheet_read", disabled=not ready):
+            with st.spinner("🔎 시간표를 읽는 중입니다"):
+                rows, closed, problem = read_files((files or [])[:3], text)
+            if rows:
+                note = f"테마 {len(rows)}개를 읽었어요. 맞는지 확인해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐어요." if closed else "") + (f" {problem}" if problem else "")
+                ss.sheet = {"store_id": labels.get(picked), "name": name if region else stores_by_id[labels[picked]]["name"], "region": region, "rows": rows, "note": note}
+                st.rerun()
+            st.warning(problem or "시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 캡처하거나 글로 적어 주세요.")
+
+
+def sheet_check(need: list[dict]) -> None:
+    """읽은 값을 이용자가 확인하고 고친 뒤 담는다."""
+    sheet, no = ss.sheet, ss.sheet_no
+    known = {timetable._norm(t["name"]): t for t in ai_context()["catalog"] if t["store_id"] == sheet["store_id"]}
+    wanted = [timetable._norm(n["name"]) for n in need]
+    merged: dict[str, dict] = {}
+    for r in sheet["rows"]:   # 사진 여러 장에 나뉘어 있는 같은 테마는 합친다
+        old = merged.setdefault(timetable._norm(r["name"]), {**r, "times": []})
+        old["times"] = sorted({*old["times"], *r["times"]})
+        old["duration_min"] = old.get("duration_min") or r.get("duration_min")
+    st.markdown(f"**🏠 {plain(sheet['name'])}**")
+    st.success(sheet["note"])
+    with st.form(f"sheet_form_{no}", border=False):
+        days = ["*", *sheet_dates()]
+        day = st.selectbox("어느 날의 시간표인가요?", days, format_func=lambda d: "여행 날짜 모두" if d == "*" else engine.date_label_ko(d), key=f"sheet_day_{no}")
+        st.markdown("**🎫 하고 싶은 테마를 체크해 주세요**")
+        rows = []
+        for i, (norm, r) in enumerate(merged.items()):
+            item = known.get(norm) or {}
+            match = any(w and (w in norm or norm in w) for w in wanted)
+            with st.container(border=True):
+                want = st.checkbox(f"**{plain(r['name'])}** 담기", value=match or len(merged) == 1, key=f"sheet_want_{no}_{i}")
+                name = st.text_input("테마 이름", value=item.get("name") or r["name"], key=f"sheet_name_{no}_{i}", max_chars=60, disabled=bool(item))
+                minutes = st.number_input("몇 분 테마인가요?", 10, 300, value=r.get("duration_min") or item.get("min"), step=5, key=f"sheet_min_{no}_{i}")
+                times = st.text_input("시작 시각", value=", ".join(r["times"]), key=f"sheet_times_{no}_{i}", max_chars=300, placeholder="예: 10:30, 12:00")
+            rows.append({"want": want, "id": item.get("id"), "name": item.get("name") or name, "minutes": minutes, "times": times, "genre": r.get("genre") or item.get("genre")})
+        share = st.checkbox("그날의 전체 시간표예요. 운영진에게도 보내기 (승인되면 다른 사람도 볼 수 있어요)", key=f"sheet_share_{no}")
+        done = st.form_submit_button("🧺 체크한 테마 담기", type="primary", width="stretch")
+    if st.button("✖️ 다시 넣기", key="sheet_cancel", type="tertiary"):
+        ss.sheet, ss.sheet_no = None, no + 1
+        st.rerun()
+    if done:
+        problem = take_sheet(rows, day, share)
+        if problem:
+            st.warning(problem)
+        else:
+            st.rerun()
+
+
+def take_sheet(rows: list[dict], day: str, share: bool) -> str | None:
+    """확인한 시간표를 저장하고 체크한 테마를 담는다. 문제가 있으면 이유를 돌려주고 아무것도 바꾸지 않는다."""
+    sheet = ss.sheet
+    wanted = [r for r in rows if r["want"]]
+    if not wanted:
+        return "하고 싶은 테마를 하나 이상 체크해 주세요."
+    for r in wanted:
+        if not (r["name"] or "").strip() or not timetable.read_times(r["times"])[0]:
+            return f"{plain(r['name'] or '체크한 테마')}: 테마 이름과 시작 시각을 적어 주세요."
+    # 체크하지 않은 테마는 값이 다 있는 것만 함께 저장해, 나중에 말로 담을 수 있게 한다
+    keep = [r for r in rows if r["want"] or (r["minutes"] and (r["name"] or "").strip() and not timetable.read_times(r["times"])[1])]
+    store = stores_by_id.get(sheet["store_id"]) or temp_store(sheet["name"], sheet["region"])
+    known = [t for t in all_themes if t.get("store_id") == store["id"]]
+    problem = save_manual(store, known, keep, day, share)
+    if problem:
+        return problem
+    saved = {timetable._norm(m["name"]): tid for tid, m in ss.manual[store["id"]].items()}
+    names = []
+    for r in wanted:
+        tid = saved[timetable._norm(r["name"])]
+        ss.cart.setdefault(tid, {"store_id": store["id"], "name": ss.manual[store["id"]][tid]["name"], "day": None})
+        if ss.draft and tid in ss.draft["add"]:
+            ss.draft["add"].remove(tid)
+        names.append(full_name(ss.cart[tid]["name"], store["name"]))
+    got = [timetable._norm(r["name"]) for r in wanted]
+    ss.need_sheet = [n for n in ss.need_sheet if not any(timetable._norm(n["name"]) in g or g in timetable._norm(n["name"]) for g in got)]
+    ss.sheet, ss.sheet_no, ss.manual_note = None, ss.sheet_no + 1, None
+    following = "아래 조건을 확인하고 '맞아요'를 눌러 주세요." if ss.draft else "'이 조건으로 일정 계산하기'를 누르면 바로 짜 드려요. 다른 매장도 있으면 이어서 넣어 주세요." if ss.trip else "언제 가시나요? 날짜와 시간을 적어 주세요. 다른 매장도 있으면 이어서 넣어 주세요."
+    say("assistant", f"📷 주신 시간표로 담았어요: {', '.join(names)}\n{following}")
+    return None
+
+
 def chat_view() -> None:
     shown = ss.chat[-10:]
     for m in [{"role": "assistant", "text": GREETING}, *shown] if len(ss.chat) <= 10 else shown:
@@ -1395,20 +1537,25 @@ def chat_view() -> None:
         say("user", text.strip())   # 내 말풍선부터 보여 주고 처리는 다음 실행에서 한다
         ss.job = {"kind": "message", "text": text.strip()}
         st.rerun()
+    sheet_panel()
     with st.container(horizontal=True, key="chat_tools"):
         if not started and st.button("🖱️ 직접 고르기", key="open_manual"):
             go("trip")
         if (ss.trip or ss.chat) and st.button("🔄 처음부터 다시", key="reset", type="tertiary"):
             ss.trip, ss.draft, ss.result, ss.edit_note, ss.job = None, None, None, None, None
-            ss.cart, ss.chat, ss.pending_texts = {}, [], []
+            ss.cart, ss.chat, ss.pending_texts, ss.need_sheet, ss.sheet = {}, [], [], [], None
             for key, value in OPT_DEFAULTS.items():
                 ss[key] = value
             st.rerun()
 
 
 def store_area(store: dict) -> str:
-    """세부 지역. 운영진이 정하지 않았으면 구 이름을 쓴다."""
-    return str(store.get("area") or store.get("district") or "기타")
+    """세부 지역. 나눠 둔 세부 지역이 없는 곳에서는 구 이름을 쓴다."""
+    return class_of(store)[1] or str(store.get("district") or REST)
+
+
+def class_of(store: dict) -> tuple[str, str]:
+    return region_tools.classify(store, region_map)
 
 
 def guess_region(text: str) -> str | None:
@@ -1418,12 +1565,13 @@ def guess_region(text: str) -> str | None:
 
 def region_tree() -> dict[str, list[str]]:
     """{지역: [세부 지역]}. 운영진이 등록한 분류에, 매장에 이미 쓰고 있는 이름을 더한다."""
-    out = {k: list(v) for k, v in (dataset.get("regions") or {}).items()}
-    for x in dataset.get("stores", []):
-        areas = out.setdefault(x.get("region") or "기타", [])
-        if x.get("area") and x["area"] not in areas:
-            areas.append(x["area"])
-    return dict(sorted(out.items()))
+    out = {k: list(dict.fromkeys(region_tools.plain_area(a) for a in v)) for k, v in (dataset.get("regions") or {}).items()}
+    for area_of in (lambda x: region_tools.plain_area(x.get("area")), lambda x: region_tools.classify(x, out)[1]):   # 이름 있는 세부 지역을 먼저 모은 뒤, 나머지를 기타로 묶는다
+        for x in dataset.get("stores", []):
+            areas = out.setdefault(x.get("region") or REST, [])
+            if area_of(x) and area_of(x) not in areas:
+                areas.append(area_of(x))
+    return {k: sorted(v, key=lambda a: a == REST) for k, v in sorted(out.items())}
 
 
 def map_link(store: dict) -> str:
@@ -1527,12 +1675,18 @@ def manual_store(name: str, url: str) -> dict:
     return {"kind": "manual", "name": name[:60], "base": "", "url": url if re.match(r"https?://", url) else "", "branches": []}
 
 
-def add_manual_store(name: str, region: str, address: str, url: str) -> None:
+def temp_store(name: str, region: str, address: str = "", url: str = "") -> dict:
+    """이번 접속에서만 쓰는 매장."""
     store = {
         "id": "store_" + hashlib.sha256(f"manual|{region}|{timetable._norm(name)}".encode()).hexdigest()[:10],
         "name": name, "region": region, "district": None, "address": address or None, "lat": None, "lng": None, "booking_url": url or None, "sync": None,
     }
     ss.temp_stores[store["id"]] = store
+    return store
+
+
+def add_manual_store(name: str, region: str, address: str, url: str) -> None:
+    store = temp_store(name, region, address, url)
     ss.lookup = None
     ss.lookup_note = ("success", f"🎉 {name}을(를) 추가했습니다. 매장을 열어 시간표를 입력해 주세요.")
     ss.next_region, ss.open_store = region, store["id"]
@@ -1678,12 +1832,13 @@ def run_schedule() -> None:
         current = {tid: pace.without_busy(t, busy) for tid, t in current.items()}
     current = {tid: pace.shorten(t, paces.get(tid, 0)) for tid, t in current.items()}
     empty = [tid for tid in ss.cart if tid in current and not (current[tid].get("time_slots") or any((current[tid].get("time_slots_by_date") or {}).values()))]
+    want_sheet([{"store_id": c["store_id"], "name": c["name"]} for tid, c in ss.cart.items() if tid not in current or tid in empty])
     for tid in empty:   # 시간표가 하나도 없으면 엔진에 넣을 수 없다
         missing.append(full_name(ss.cart[tid]["name"], (stores_by_id.get(ss.cart[tid]["store_id"]) or {}).get("name")) + " (시간표 입력 필요)")
         del current[tid]
     selected = [{"theme_id": tid, "theme": current[tid], "pinned_date": days[c["day"] - 1]["date"] if c["day"] else None} for tid, c in ss.cart.items() if tid in current]
     if not selected:
-        ss.result = {"ok": False, "diagnostics": {"reason": "담은 테마의 시간표를 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요."}}
+        ss.result = {"ok": False, "diagnostics": {"reason": "담은 테마의 시간표를 불러오지 못했습니다. " + SHEET_ASK}}
         return
     ds = {**dataset, "themes": list(current.values())}
     resolver = api_clients.build_travel_time_fn(dataset=ds, storage=store_obj, secrets=secrets)
@@ -1739,7 +1894,7 @@ def run_schedule() -> None:
                 refs.setdefault(f"{engine.date_label_ko(d)}은 {engine.date_label_ko(src['source_date'])} 시간표", []).append(s_["theme"]["name"])
     result["_refs"] = sorted(refs)
     if missing:
-        result.setdefault("warnings", []).append("시간표를 찾지 못한 테마는 뺐습니다: " + ", ".join(missing))
+        result.setdefault("warnings", []).append("시간표를 찾지 못한 테마는 뺐습니다: " + ", ".join(missing) + ". " + SHEET_ASK)
     if any(timetable.is_holiday(date.fromisoformat(d["date"])) for d in days):
         result.setdefault("warnings", []).append("공휴일이 들어 있습니다. 매장이 다른 시간표를 쓸 수 있으니 확인하세요.")
     ss.result = result
@@ -1853,16 +2008,16 @@ def admin_catalog() -> None:
     region = st.pills("📍 지역 (안 고르면 전체)", list(region_map), key="catalog_region")
     area = None
     if region:
-        used = {x.get("area") or "" for x in dataset.get("stores", []) if (x.get("region") or "기타") == region}
-        areas = [a for a in region_map[region] if a in used] + ([""] if "" in used else [])
+        used = {class_of(x)[1] for x in dataset.get("stores", []) if class_of(x)[0] == region}
+        areas = [a for a in region_map[region] if a in used]
         if len(areas) > 1:
-            area = st.pills("🗺️ 세부 지역 (안 고르면 전체)", areas, format_func=lambda a: a or "정하지 않음", key=f"catalog_area_{region}")
+            area = st.pills("🗺️ 세부 지역 (안 고르면 전체)", areas, key=f"catalog_area_{region}")
     only_todo = st.toggle("✏️ 가격이나 오픈 시각이 빈 매장만", key="catalog_todo")
     words = [timetable._norm(w) for w in query.split() if timetable._norm(w)]
     stores = []
     for x in sorted((x for x in dataset.get("stores", []) if x["id"] not in ss.temp_stores), key=lambda x: (str(x.get("region")), store_area(x), str(x.get("name")))):
         text = timetable._norm(" ".join([str(x.get("name")), str(x.get("region")), store_area(x), *(str(t.get("name")) for t in by_store.get(x["id"], []))]))
-        if (not region or (x.get("region") or "기타") == region) and (area is None or (x.get("area") or "") == area) and all(w in text for w in words) and (not only_todo or todo.get(x["id"])):
+        if (not region or (x.get("region") or "기타") == region) and (area is None or class_of(x)[1] == area) and all(w in text for w in words) and (not only_todo or todo.get(x["id"])):
             stores.append(x)
     bulk_sites(stores)
     st.markdown(f"**🏠 매장 {len(stores)}곳** · 이름을 누르면 고칠 수 있어요")
@@ -2027,7 +2182,12 @@ def kakao_key() -> str:
 
 def known_sites() -> dict[str, str]:
     """이미 사이트를 아는 브랜드 {상호: 주소}. 같은 브랜드의 다른 지점은 검색하지 않아도 된다."""
-    return {sites.brand(str(x["name"]), [str(x.get("region") or ""), *store_area(x).split()]): x["sync"]["base"] for x in dataset.get("stores", []) if timetable.is_live(x)}
+    out = {}
+    for x in dataset.get("stores", []):
+        url = x["sync"]["base"] if timetable.is_live(x) else str(x.get("booking_url") or "")
+        if x["id"] not in ss.temp_stores and url.startswith("http") and not sites.host_in(url, sites.NOT_OFFICIAL):
+            out[sites.brand_of(x)] = url
+    return out
 
 
 def search_site(store: dict) -> tuple[str | None, tuple[str, str]]:
@@ -2067,15 +2227,14 @@ def bulk_sites(stores: list[dict]) -> None:
     hits: dict = ss.setdefault("site_hits", {})
     todo = [x for x in empty if x["id"] not in hits]
     with st.expander(f"🌐 공식 사이트 자동으로 찾기 · 사이트 없는 매장 {len(empty)}곳", expanded=any(x["id"] in hits for x in empty)):
-        st.caption("카카오 웹 검색으로 찾고 사이트를 열어 매장 이름을 확인합니다. AI 사용량은 들지 않습니다.")
+        st.caption("**사이트 제목에 매장 이름이 있는 곳만** 가져옵니다. 여러 매장을 모아 둔 예약·후기 사이트는 뺍니다. 같은 브랜드의 지점은 한 사이트를 함께 씁니다. 한 지점의 사이트를 직접 저장해 두면 나머지 지점은 그 사이트로 채웁니다.")
         label = f"🌐 {min(len(todo), MAX_FIND)}곳 찾기" + (f" (남은 매장 {len(todo)}곳)" if len(todo) > MAX_FIND else "") if todo else "🔄 못 찾은 매장 다시 찾기"
         if (todo or any(not hits.get(x["id"]) for x in empty)) and st.button(label, key="site_find_all", type="primary" if todo else "secondary"):
             batch = (todo or [x for x in empty if not hits.get(x["id"])])[:MAX_FIND]
             client, known = api_clients.KakaoLocalClient(kakao_key()), known_sites()
             with st.spinner(f"🌐 매장 {len(batch)}곳의 사이트를 찾는 중입니다. 1분쯤 걸릴 수 있습니다"):
                 try:
-                    with ThreadPoolExecutor(max_workers=5) as pool:
-                        found = list(pool.map(lambda x: sites.find(x, client.search_web, known), batch))
+                    found = sites.find_all(batch, client.search_web, known)
                     ss.site_hits = {**hits, **{x["id"]: h for x, h in zip(batch, found)}}
                 except api_clients.KakaoApiError as exc:
                     print(f"[kakao] 웹 검색 실패: {str(exc)[:40]}")
@@ -2091,7 +2250,7 @@ def bulk_sites(stores: list[dict]) -> None:
                 key=f"site_table_{ss.get('table_version', 0)}", hide_index=True, width="stretch", num_rows="fixed", disabled=["매장", "사이트 제목", "시간표"],
                 column_config={"저장": st.column_config.CheckboxColumn(width="small"), "찾은 사이트": st.column_config.LinkColumn(max_chars=200)},
             )
-            st.caption("이름이 확실히 맞는 곳만 미리 체크했습니다. 링크를 열어 확인하고 저장하세요.")
+            st.caption("제목이 확실히 맞는 곳만 미리 체크했습니다. 링크를 열어 확인하고 저장하세요.")
             chosen = [(x, r) for x, r in zip(ready, rows) if cell(r["저장"]) and re.match(r"https?://", str(cell(r["찾은 사이트"]) or ""))]
             if st.button(f"💾 선택한 {len(chosen)}곳 저장", key="site_save_all", type="primary", width="stretch", disabled=not chosen):
                 infos = {}
@@ -2130,7 +2289,7 @@ def catalog_store_form(store: dict) -> None:
     with st.form(f"catalog_store_{sid}", border=False):
         name = st.text_input("매장 이름", value=store.get("name") or "", key=f"cs_name_{sid}", max_chars=60)
         options = class_options()
-        place = st.selectbox("분류", options, index=options.index(region_tools.key_of(store)), format_func=region_tools.label, key=f"cs_class_{sid}", help="목록은 🗺️ 지역 탭에서 고칠 수 있습니다.")
+        place = st.selectbox("분류", options, index=options.index(class_of(store)), format_func=region_tools.label, key=f"cs_class_{sid}", help="목록은 🗺️ 지역 탭에서 고칠 수 있습니다.")
         address = st.text_input("주소", value=store.get("address") or "", key=f"cs_address_{sid}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
         url = st.text_input("공식 사이트 · 예약 페이지 (네이버 예약 링크도 가능)", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 주소에 지점 번호(?branch=3)까지 넣어 주세요.")
         saved = st.form_submit_button("💾 매장 정보 저장")
@@ -2157,7 +2316,7 @@ def catalog_store_form(store: dict) -> None:
         store_obj.save_store_info(sid, info)
         if (info.get("sync") or {}).get("kind") == "eve":
             load_new_themes({**store, **info})
-        if place != region_tools.key_of(store):
+        if place != class_of(store):
             store_obj.save_layout(region_map, {sid: {"region": place[0], "area": place[1]}})
 
     save_or_warn(save, "매장 정보를 저장했습니다.")
@@ -2328,11 +2487,12 @@ def catalog_update(theme: dict, v: dict, rule: dict | None) -> tuple[dict, str |
 
 
 def official_stores() -> list[dict]:
-    return [x for x in dataset.get("stores", []) if x["id"] not in ss.temp_stores]
+    """등록된 매장. 분류는 화면에 쓰는 이름(세부 지역이 비었으면 기타)으로 바꿔 준다."""
+    return [{**x, "region": class_of(x)[0], "area": class_of(x)[1]} for x in dataset.get("stores", []) if x["id"] not in ss.temp_stores]
 
 
 def class_options() -> list[tuple[str, str]]:
-    return list(dict.fromkeys([*region_tools.keys(region_map, official_stores()), *((r, "") for r in region_map)]))
+    return list(dict.fromkeys([*region_tools.keys(region_map, official_stores()), *((r, REST if areas else "") for r, areas in region_map.items())]))
 
 
 def save_classes(tree: dict, changes: dict, message: str) -> None:
@@ -2389,7 +2549,7 @@ def edit_classes() -> None:
         st.warning(problem)
     elif tree != region_tools.tree_of(items) or changes:
         if lost:
-            st.warning(f"지운 분류에 있던 매장 {len(lost)}곳은 '세부 지역 없음'이나 '기타'로 옮겨집니다: " + ", ".join(plain(x) for x in lost[:5]) + (" 등" if len(lost) > 5 else ""))
+            st.warning(f"지운 분류에 있던 매장 {len(lost)}곳은 '기타'로 옮겨집니다: " + ", ".join(plain(x) for x in lost[:5]) + (" 등" if len(lost) > 5 else ""))
         st.info(f"✏️ 아직 저장하지 않았습니다. 저장하면 매장 {len(changes)}곳의 분류가 바뀝니다.")
         if st.button("💾 분류 저장", type="primary", width="stretch", key="class_save"):
             save_classes(tree, changes, "분류를 저장했습니다.")
@@ -2420,9 +2580,6 @@ def edit_store_classes() -> None:
         save_classes(region_map, changes, "저장했습니다.")
 
 
-REST = "기타"   # 정해 둔 세부 지역에 들지 않는 나머지
-
-
 def place_search(region: str, areas: list[str]) -> None:
     st.markdown("#### 🔎 카카오맵에서 방탈출 매장 찾기")
     kakao = kakao_key()
@@ -2443,9 +2600,9 @@ def place_search(region: str, areas: list[str]) -> None:
             try:
                 hits = client.find_rest(region, named) if rest else client.find_escape_rooms(where)
                 if rest:   # 이미 다른 분류에 넣어 둔 매장도 뺀다
-                    elsewhere = {str(x["kakao_id"]) for x in dataset.get("stores", []) if x.get("kakao_id") and region_tools.key_of(x) not in ((region, ""), (region, REST))}
+                    elsewhere = {str(x["kakao_id"]) for x in dataset.get("stores", []) if x.get("kakao_id") and class_of(x) != (region, REST)}
                     hits = [h for h in hits if h["id"] not in elsewhere]
-                ss.places = {"where": where, "area": (REST if REST in areas else None) if rest else area, "region": region, "hits": hits}
+                ss.places = {"where": where, "area": area, "region": region, "hits": hits}
             except api_clients.KakaoApiError as exc:
                 print(f"[kakao] 장소 검색 실패: {str(exc)[:40]}")
                 ss.places = None

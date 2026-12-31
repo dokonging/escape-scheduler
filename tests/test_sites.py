@@ -38,9 +38,41 @@ def test_finds_official_site_and_skips_blogs_and_lists():
     asked = []
     search = lambda q: asked.append(q) or ["https://blog.naver.com/a/1", "https://list.example/shop/3", "https://secret.example/about"]  # noqa: E731
     hit = sites.find({"name": "비밀의화원 홍대점", "area": "홍대"}, search, get=web)
-    assert hit["url"] == "https://secret.example/reserve" and hit["sure"] and hit["sync"] is None
-    assert asked[0] == "비밀의화원 홍대점 방탈출 공식 홈페이지 예약"
+    assert hit["url"] == "https://secret.example/" and hit["sure"] and hit["sync"] is None
+    assert asked == ["비밀의화원 방탈출 홈페이지", "비밀의화원 방탈출", "비밀의화원 홍대점 예약"]
     assert sites.find({"name": "전혀다른곳 홍대점"}, search, get=web) is None
+
+
+def test_name_in_the_body_is_not_enough():
+    pages = {
+        "https://book.example/": "<title>방탈출 예약은 여기서</title>도어이스케이프 홍대점 비밀의화원 제로월드",
+        "https://door.example/": "<title>도어이스케이프 | 홈</title>강남 가든점 홍대점",
+    }
+    get = lambda url: (url, pages[url])  # noqa: E731
+    search = lambda q: ["https://book.example/shop/1", "https://door.example/"]  # noqa: E731
+    for name in ("도어이스케이프 홍대점", "도어이스케이프강남가든점"):   # 띄어쓰지 않은 지점 이름도 제목 조각으로 알아본다
+        assert sites.find({"name": name}, search, get=get)["url"] == "https://door.example/"
+    assert sites.find({"name": "제로월드 강남점"}, search, get=get) is None
+
+
+def test_branches_share_one_site_and_one_search():
+    asked = []
+    get = lambda url: (url, "<title>도어이스케이프 | 홈</title>")  # noqa: E731
+    stores = [{"name": "도어이스케이프 홍대점"}, {"name": "도어이스케이프 이수역점"}, {"name": "다른곳 홍대점"}]
+    found = sites.find_all(stores, lambda q: asked.append(q) or ["https://door.example/"], {}, get)
+    assert [h and h["url"] for h in found] == ["https://door.example/", "https://door.example/", None]
+    assert sum("도어이스케이프" in q for q in asked) == 3
+
+
+@pytest.mark.parametrize("text, rows", [
+    ("접견 75분 10:30, 오후 1시 30분", [("접견", 75, ["10:30", "13:30"])]),
+    ("접견 (75분)\n10:30 / 12:00\n잉카: 60분 11시", [("접견", 75, ["10:30", "12:00"]), ("잉카", 60, ["11:00"])]),
+    ("섹션13 10:30", [("섹션13", None, ["10:30"])]),
+    ("접견 하고 싶어요", None), ("접견 75분 10:30 매진", None), ("10:30", None),
+])
+def test_typed_timetable_is_read_without_ai(text, rows):
+    out = timetable.read_lines(text)
+    assert (out and [(r["name"], r["duration_min"], r["times"]) for r in out]) == rows
 
 
 def test_eve_site_picks_the_branch(monkeypatch):

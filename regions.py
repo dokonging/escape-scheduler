@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
 Key = tuple[str, str]   # (큰 분류, 세부 지역 또는 "")
-NONE = "기타"           # 분류가 사라진 매장이 가는 곳
+NONE = "기타"           # 분류가 사라진 매장이 가는 곳. 세부 지역에서는 "나머지"라는 뜻이다
 BROAD = ("경상", "전라", "충청", "강원", "수도권", "영남", "호남", NONE)   # 지도 검색어로는 쓸모없는 넓은 이름
 
 
@@ -15,6 +16,18 @@ def clean(value: Any) -> str:
 
 def key_of(store: Mapping[str, Any]) -> Key:
     return (store.get("region") or NONE, store.get("area") or "")
+
+
+def plain_area(area: Any) -> str:
+    """'(기타)', '기타.' 처럼 적은 것도 '기타' 하나로 본다."""
+    text = clean(area)
+    return NONE if re.sub(r"[^0-9A-Za-z가-힣]", "", text) == NONE else text
+
+
+def classify(store: Mapping[str, Any], tree: Mapping[str, Sequence[str]]) -> Key:
+    """화면에 쓰는 분류. 세부 지역을 나눠 둔 곳에서 세부 지역이 빈 매장은 '기타'이다."""
+    region = store.get("region") or NONE
+    return region, plain_area(store.get("area")) or (NONE if tree.get(region) else "")
 
 
 def label(key: Key) -> str:
@@ -53,8 +66,8 @@ def regroup(stores: Sequence[Mapping[str, Any]], moved: Mapping[Key, Key], added
     for s in stores:
         old = key_of(s)
         new = moved.get(old)
-        if new is None:   # 지운 분류: 큰 분류가 남아 있으면 세부 지역만 비우고, 없으면 기타로 보낸다
-            new = (old[0] if old[0] in tree else NONE, "")
+        if new is None:   # 지운 분류: 큰 분류가 남아 있으면 그 안의 기타로, 없으면 큰 분류 기타로 보낸다
+            new = (old[0], NONE if tree[old[0]] else "") if old[0] in tree else (NONE, "")
             tree.setdefault(new[0], [])
             lost.append(str(s.get("name")))
         if new != old:

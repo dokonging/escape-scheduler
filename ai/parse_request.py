@@ -125,6 +125,11 @@ def empty_draft() -> dict[str, Any]:
     }
 
 
+def missing_themes(text: str) -> list[str]:
+    """답에 적힌 '찾지 못한 테마' 이름들. 시간표를 받을 때 쓴다."""
+    return list(dict.fromkeys(re.findall(r"'([^'\n]{1,40})'은 찾지 못한 테마", text)))
+
+
 def has_changes(draft: dict[str, Any]) -> bool:
     return any(draft.get(k) for k in ("trip_dates", "days", "options", "style", "add", "remove", "pins", "paces"))
 
@@ -382,7 +387,7 @@ def validate(raw: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             add.append(tid)
     draft["add"] = [t for t in add if t not in remove and t not in ctx["cart"]]
     draft["remove"] = [t for t in remove if t in ctx["cart"]]
-    draft["rejected"] += [f"'{u}'은 찾지 못한 테마입니다. '홍대 지구별방탈출'처럼 지역이나 매장을 함께 적거나 테마 추가하기에서 골라 주세요." for u in dict.fromkeys(unknown)]
+    draft["rejected"] += [f"'{u}'은 찾지 못한 테마입니다. 아래 '📷 시간표 넣기'에 예약 화면 캡처나 시간표를 넣어 주시면 그대로 짜 드려요. '홍대 지구별방탈출'처럼 지역이나 매장을 함께 적으셔도 찾아봅니다." for u in dict.fromkeys(unknown)]
 
     draft["questions"] = list(dict.fromkeys(_texts(raw.get("missing_info")) + draft["questions"]))
     if not trip:

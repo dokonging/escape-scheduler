@@ -737,7 +737,7 @@ def test_admin_registers_all_places_at_once_and_can_undo(data_dir: Path, monkeyp
     at.button(key="place_add_all").click()
     run(at)
     added = lambda: [x for x in storage.LocalStorage(data_dir).dataset()["stores"] if str(x["name"]).startswith("새방탈출")]  # noqa: E731
-    assert len(added()) == 3 and all(x["region"] == "인천" and x["area"] is None and x["address"] is None for x in added())
+    assert len(added()) == 3 and all(x["region"] == "인천" and x["area"] == "기타" and x["address"] is None for x in added())
     assert not has_button(at, "place_add_all")
     at.button(key="place_undo").click()
     run(at)
@@ -761,9 +761,97 @@ def test_admin_filters_catalog_by_sub_area(data_dir: Path):
     at.session_state["catalog_area_대구"] = "동구"
     run(at)
     assert shown() == {"cat_plus_escape"}
-    at.session_state["catalog_area_대구"] = ""
+    at.session_state["catalog_area_대구"] = "기타"   # 세부 지역이 빈 매장은 기타로 보인다
     run(at)
     assert shown() == {"cat_store_z"}
+
+
+def test_old_rest_names_are_shown_as_one(data_dir: Path, tables: dict):
+    st_ = storage.LocalStorage(data_dir)
+    st_.save_regions({"서울": ["홍대", "(기타)"]})
+    st_.add_stores([{"id": "s1", "name": "예전기타", "region": "서울", "area": "(기타)"}, {"id": "s2", "name": "빈칸", "region": "서울", "area": None}])
+    at = admin_catalog()
+    at.session_state["catalog_region"] = "서울"
+    at.session_state["catalog_area_서울"] = "기타"
+    run(at)
+    assert {b.key for b in at.button if b.key and b.key.startswith("cat_")} == {"cat_s1", "cat_s2"}
+
+
+SHEET = "접견 75분 10:30, 12:00\n없던테마 60분 14:00, 오후 5시 30분"
+
+
+def give_sheet(at: AppTest, store: str, text: str, region: str | None = None) -> AppTest:
+    no = at.session_state["sheet_no"]
+    at.session_state[f"sheet_store_{no}"] = store
+    run(at)
+    if region:
+        at.selectbox(key=f"sheet_region_{no}").set_value(region)
+    at.text_area(key=f"sheet_text_{no}").set_value(text)
+    run(at)
+    at.button(key="sheet_read").click()
+    return run(at)
+
+
+def take_sheet(at: AppTest) -> AppTest:
+    next(b for b in at.button if "체크한 테마 담기" in b.label).click()
+    return run(at)
+
+
+def test_chat_plans_with_given_timetable(monkeypatch: pytest.MonkeyPatch):
+    """등록되지 않은 매장도 이용자가 준 시간표 그대로 계산한다(AI 없이)."""
+    from streamlit.testing.v1 import element_tree
+
+    def typed(self):   # AppTest 는 목록에 없는 값을 새로 적는 선택칸을 아직 흉내 내지 못한다
+        ws = element_tree.WidgetState()
+        ws.id = self.id
+        if self.value is not None:
+            ws.string_value = self.format_func(self.value)
+        return ws
+
+    monkeypatch.setattr(element_tree.Selectbox, "_widget_state", property(typed))
+    at = give_sheet(run(AppTest.from_file(APP, default_timeout=60)), "처음보는방탈출 홍대점", SHEET, "서울")
+    assert at.session_state["cart"] == {} and at.text_input(key="sheet_times_0_1").value == "14:00, 17:30"   # 확인하기 전에는 담지 않는다
+    take_sheet(at)
+    assert any("하나 이상 체크" in w.value for w in at.warning)
+    at.checkbox(key="sheet_want_0_1").check()
+    take_sheet(at)
+    assert [c["name"] for c in at.session_state["cart"].values()] == ["없던테마"] and "언제 가시나요" in bubbles(at)[-1][1]
+    ask(at, "1월 21일 당일치기")
+    day = at.session_state["result"]["plans"][0]["days"][0]
+    assert [t["theme_name"] if "theme_name" in t else t["name"] for t in day["themes"]] == ["없던테마"] and day["themes"][0]["start"] in ("14:00", "17:30")
+
+
+def test_missing_theme_asks_for_its_timetable():
+    at = start("당일치기")
+    ask(at, "플러스이스케이프 없던테마 하고 싶어", confirm=False)
+    at.session_state["chat"] = [{"role": "assistant", "text": "⚠️ '없던테마'은 찾지 못한 테마입니다."}]
+    at.session_state["need_sheet"] = [{"store_id": None, "name": "없던테마"}]
+    run(at)
+    assert any("시간표가 필요한 테마: 없던테마" in i.value for i in at.info)
+    give_sheet(at, "플러스이스케이프 · 대구", SHEET)
+    assert at.checkbox(key="sheet_want_0_1").value and not at.checkbox(key="sheet_want_0_0").value   # 찾던 테마만 미리 체크한다
+    take_sheet(at)
+    assert at.session_state["need_sheet"] == []
+    at.button(key="run_btn").click()
+    run(at)
+    assert at.session_state["result"]["ok"]
+
+
+def test_given_timetable_beats_another_days_timetable():
+    at = give_sheet(start("당일치기"), "서울이스케이프룸 대구 동성로점 · 대구", "접견 75분 09:10")
+    take_sheet(at)
+    assert list(at.session_state["cart"]) and len(at.session_state["cart"]) == 1
+    at.button(key="run_btn").click()
+    run(at)
+    assert "09:10" in json.dumps(at.session_state["result"]["plans"][0], ensure_ascii=False, default=str)
+
+
+def test_theme_without_timetable_is_asked_for(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(timetable, "load_stores", lambda jobs, days, today: {s["id"]: ([], []) for s, _ in jobs})
+    at = start("당일치기")
+    ask(at, "루나빌리지 하고 싶어")
+    assert at.session_state["need_sheet"] == [{"store_id": "plus_escape", "name": "루나빌리지"}]
+    assert any("시간표 넣기" in text for _, text in bubbles(at)) and at.selectbox(key="sheet_store_1").value == "플러스이스케이프 · 대구"
 
 
 def test_admin_finds_sites_in_bulk(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):

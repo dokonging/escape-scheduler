@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+import regions
+
 MODE_NAMES = {"auto": "🧭 이동수단 추천", "transit": "🚌 대중교통", "walk": "🚶 도보", "taxi": "🚕 택시·자차"}
 WALK_MAX = 15     # 걸어서 이 시간 안이면 도보
 WALK_NEAR = 10    # 대중교통을 골라도 걸어서 이 시간 안이면 도보(탈 버스가 없거나 기다리는 시간이 더 길다)
@@ -37,7 +39,7 @@ class Planner:
     def pick(self, a: Mapping[str, Any], b: Mapping[str, Any]) -> tuple[str, float, dict[str, Any]]:
         if self.mode in ("walk", "taxi"):
             return (self.mode, *self.base.lookup(a, b, self.mode))
-        near = bool(a.get("area")) and a.get("area") == b.get("area") and a.get("region") == b.get("region")
+        near = regions.plain_area(a.get("area")) not in ("", regions.NONE) and a.get("area") == b.get("area") and a.get("region") == b.get("region")
         walk = self.base.lookup(a, b, "walk")
         if not walk[1].get("fallback") and walk[0] <= (WALK_MAX if self.mode == "auto" else WALK_NEAR):
             return ("walk", *walk)   # 걸어갈 거리면 다른 수단은 찾아보지 않는다(카카오 무료 횟수 절약)
