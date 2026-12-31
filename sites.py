@@ -48,8 +48,13 @@ def pick_branch(name: str, branches: Sequence[Mapping[str, str]]) -> str | None:
     """여러 지점 가운데 매장 이름에 들어 있는 지점."""
     if len(branches) == 1:
         return str(branches[0]["id"])
-    flat = timetable._norm(name)
-    hits = [(len(key), str(b["id"])) for b in branches if (key := re.sub(r"점$", "", timetable._norm(b["name"]))) and key in flat]
+    plain = lambda v: timetable._norm(re.sub("[Ⅱ-Ⅳ]", lambda m: str("ⅠⅡⅢⅣ".index(m.group()) + 1), str(v)))  # noqa: E731
+    flat, hits = plain(name), []
+    for b in branches:   # 'DTH점(부평)'은 괄호 안팎을 따로도 본다
+        keys = [re.sub(r"점$", "", plain(p)) for p in (b["name"], *re.split(r"[()]", b["name"]))]
+        size = max((len(k) for k in keys if len(k) >= 2 and k in flat), default=0)
+        if size:
+            hits.append((size, str(b["id"])))
     best = sorted(hits, reverse=True)
     return best[0][1] if best and (len(best) == 1 or best[0][0] > best[1][0]) else None
 
@@ -108,10 +113,11 @@ def find(store: Mapping[str, Any], search: Callable[[str], list[str]], known: Ma
             info = timetable.inspect_url(root, get)
         except timetable.TimetableError:
             return hit
-        if info["kind"] == "eve":
-            branch = pick_branch(name, info["branches"]) if info["branches"] else "1"
-            if branch:
-                hit |= {"url": f"{info['base']}/reservation?branch={branch}", "sync": {"kind": "eve", "base": info["base"], "branch": branch}}
+        if info["kind"] in timetable.LIVE_KINDS:
+            branch = pick_branch(name, info["branches"]) if info["branches"] else ""
+            if branch is not None:
+                sync = timetable.make_sync(info, branch)
+                hit |= {"url": timetable.booking_url(sync), "sync": sync}
             else:   # 어느 지점인지 모르면 사람이 골라야 한다
                 hit["sure"] = False
         return hit

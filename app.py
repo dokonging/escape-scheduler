@@ -16,13 +16,14 @@ import importlib
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta
 
 import streamlit as st
 
 # 앱이 켜진 채로 GitHub 코드가 바뀌면 app.py 만 새로 읽히고 아래 모듈은 옛 코드로 남을 수 있다.
 # 그래서 파일이 바뀐 모듈은 다시 읽는다. (다른 모듈이 가져다 쓰는 것부터 순서대로)
-LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site")
+LOCAL_MODULES = ("engine", "regions", "storage", "api_clients", "sinbi", "timetable", "sites", "pace", "travel", "ai.client", "llm", "ai.parse_request", "ai.agent", "ai.read_photo", "ai.read_site")
 
 
 def process_started() -> float:
@@ -82,7 +83,8 @@ VIEWS = ("chat", "trip", "pick", "admin")
 TRIP_KINDS = ["당일치기", "1박 2일", "2박 3일", "더 길게"]
 NBSP = "\u00a0"  # 이모지와 글자가 다른 줄로 갈라지지 않게 한다
 MAX_LOOKUPS, MAX_ASKS, MAX_AI_PER_DAY = 10, 30, 300
-MAX_PHOTOS, MAX_MANUAL, MAX_SHEET = 10, 10, 2000
+MAX_PHOTOS, MAX_MANUAL, MAX_SHEET = 40, 10, 2000
+MAX_SHOTS = 5   # 매장 하나에 올릴 수 있는 캡처 수
 REST = region_tools.NONE   # 정해 둔 세부 지역에 들지 않는 나머지
 OPT_DEFAULTS = {"opt_players": 2, "opt_mode": "auto", "opt_same_store": True, "opt_max_plans": 3}
 # AI 가 쓰는 조건 이름(엔진과 같음) → 화면 위젯
@@ -613,12 +615,12 @@ def remember(sid: str, themes: list[dict]) -> None:
         ss.known_themes[t["id"]] = {"store_id": sid, "name": t["name"], "genre": t.get("genre"), "min": t.get("duration_min")}
 
 
-def store_card(store: dict) -> None:
+def store_card(store: dict, where: bool = False) -> None:
     sid = store["id"]
     picked = sum(1 for c in ss.cart.values() if c["store_id"] == sid)
     is_open = ss.open_store == sid
     live = timetable.is_live(store)
-    label = f"{'🔽' if is_open else '🏠'} {store['name']}" + ("" if live else "  ·  ✍️ 직접 입력") + (f"  ·  {picked}개 담음" if picked else "")
+    label = f"{'🔽' if is_open else '🏠'} {store['name']}" + (f"  ·  {place_text(store)}" if where else "") + ("" if live else "  ·  ✍️ 직접 입력") + (f"  ·  {picked}개 담음" if picked else "")
     if st.button(label, key=f"store_{sid}", width="stretch"):
         ss.open_store = None if is_open else sid
         st.rerun()
@@ -753,11 +755,11 @@ def manual_editor(store: dict, themes: list[dict]) -> None:
     has_times = any(t.get("time_slots") for t in themes)
     with st.expander("✍️ 시간표 직접 입력" + (" · 📷 사진으로 입력" if has_ai_key() else ""), expanded=not has_times or bool(note and note[0] == sid) or sid in ss.manual_rows):
         if has_ai_key():
-            files = st.file_uploader("📷 예약 화면 캡처", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"photo_{sid}_{ss.get('manual_form', 0)}")
+            files = st.file_uploader(f"📷 시간표 화면 캡처 ({MAX_SHOTS}장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"photo_{sid}_{ss.get('manual_form', 0)}")
             st.caption("🔒 사진은 Google AI로 전송됩니다. 이름이나 전화번호가 보이면 가리고 올려 주세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다.")
             if files and st.button("📷 사진에서 읽기", key=f"photo_read_{sid}", type="primary"):
                 with st.spinner("📷 사진을 읽는 중입니다"):
-                    read_photos(sid, files[:3])
+                    read_photos(sid, files[:MAX_SHOTS])
                 st.rerun()
         if note and note[0] == sid:
             getattr(st, note[1])(note[2])
@@ -830,7 +832,7 @@ def load_mentioned(text: str) -> None:
     seen = {t["store_id"] for t in ss.known_themes.values()}
     hits: dict[int, list[str]] = {}
     for x in dataset.get("stores", []):
-        if (x.get("sync") or {}).get("kind") != "eve" or x["id"] in seen or saved_themes(x["id"]):
+        if not timetable.is_live(x) or x["id"] in seen or saved_themes(x["id"]):
             continue
         area = region_tools.plain_area(x.get("area")).replace(REST, "")
         for rank, words in enumerate(([x.get("name")], [area], area.split(), [x.get("region")])):   # '대구 동성로'는 '동성로'나 '대구'로도 찾는다
@@ -1394,7 +1396,7 @@ def plan_bubbles(m: dict) -> None:
                 render_plan(plans[i], dataset)
 
 
-SHEET_ASK = "아래 '📷 시간표 넣기'에 예약 화면 캡처나 시간표를 넣어 주시면 그대로 짜 드려요."
+SHEET_ASK = "아래 '📷 시간표 넣기'에 시간표 화면 캡처나 시간표를 넣어 주시면 그대로 짜 드려요."
 PHOTO_CAPTION = "🔒 사진과 글은 Google AI로 전송됩니다. 이름이나 전화번호가 보이면 가리고 올려 주세요. 무료 등급에서는 Google의 서비스 개선에 쓰일 수 있습니다."
 
 
@@ -1412,23 +1414,23 @@ def sheet_panel() -> None:
         if need:
             st.info("📷 시간표가 필요한 테마: " + ", ".join(plain(n["name"]) for n in need))
         else:
-            st.caption("하고 싶은 테마의 예약 화면을 캡처해서 올리거나 시간표를 적어 주세요. 매장마다 한 번씩 넣으면 됩니다.")
+            st.caption("하고 싶은 테마의 시간표 화면을 캡처해서 올리거나 시간표를 적어 주세요. 매장마다 한 번씩 넣으면 됩니다.")
         no = ss.sheet_no
-        labels = {f"{x['name']} · {x.get('region') or REST}": x["id"] for x in sorted(dataset.get("stores", []), key=lambda x: str(x.get("name")))}
+        labels = {f"{x['name']} · {place_text(x)}": x["id"] for x in sorted(dataset.get("stores", []), key=lambda x: (place_text(x), str(x.get("name"))))}
         first = next((i for i, sid in enumerate(labels.values()) if need and sid == need[0]["store_id"]), None)
         picked = st.selectbox("🏠 어느 매장인가요?", list(labels), index=first, placeholder="매장 이름을 검색하거나 새로 적어 주세요", accept_new_options=True, key=f"sheet_store_{no}")
         name, region = re.sub(r"\s+", " ", str(picked or "")).strip()[:60], None
         if name and picked not in labels:
             guess = guess_region(name)
             region = st.selectbox("📍 처음 보는 매장이에요. 어느 지역인가요?", region_options, index=region_options.index(guess) if guess in region_options else None, placeholder="지역을 골라 주세요", key=f"sheet_region_{no}")
-        files = st.file_uploader("📷 예약 화면 캡처 (3장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"sheet_files_{no}") if has_ai_key() else []
+        files = st.file_uploader(f"📷 시간표 화면 캡처 (매장마다 {MAX_SHOTS}장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"sheet_files_{no}") if has_ai_key() else []
         text = st.text_area("✍️ 글로 적기", key=f"sheet_text_{no}", max_chars=MAX_SHEET, height=90, placeholder="접견 75분 10:30, 12:00, 13:30\n잉카 60분 11:00, 14:20")
         if has_ai_key():
             st.caption(PHOTO_CAPTION)
         ready = bool(name and (picked in labels or region) and (files or text.strip()))
         if st.button("🔎 시간표 읽기", type="primary", width="stretch", key="sheet_read", disabled=not ready):
             with st.spinner("🔎 시간표를 읽는 중입니다"):
-                rows, closed, problem = read_files((files or [])[:3], text)
+                rows, closed, problem = read_files((files or [])[:MAX_SHOTS], text)
             if rows:
                 note = f"테마 {len(rows)}개를 읽었어요. 맞는지 확인해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐어요." if closed else "") + (f" {problem}" if problem else "")
                 ss.sheet = {"store_id": labels.get(picked), "name": name if region else stores_by_id[labels[picked]]["name"], "region": region, "rows": rows, "note": note}
@@ -1554,6 +1556,11 @@ def store_area(store: dict) -> str:
     return class_of(store)[1] or str(store.get("district") or REST)
 
 
+def place_text(store: dict) -> str:
+    """경기 > 수원"""
+    return " > ".join(p for p in class_of(store) if p)
+
+
 def class_of(store: dict) -> tuple[str, str]:
     return region_tools.classify(store, region_map)
 
@@ -1604,7 +1611,7 @@ def search_view(query: str) -> None:
     if stores:
         st.markdown(f"**🏠 매장 {len(stores)}곳** · 눌러서 테마 보기")
         for store in stores[:10]:
-            store_card(store)
+            store_card(store, where=True)
     if not themes and not stores:
         st.info(f"'{plain(query)}'에 맞는 매장이나 테마를 찾지 못했습니다.")
     # 테마 이름은 매장을 한 번 읽어야 알 수 있다. 이용자가 누를 때만 읽는다
@@ -1701,7 +1708,7 @@ def lookup_store(query: str) -> None:
     flat = re.sub(r"\s", "", query)
     known = [x for x in dataset.get("stores", []) if len(flat) >= 2 and flat in re.sub(r"\s", "", str(x.get("name")))]
     if known:
-        ss.lookup_note = ("info", "이미 등록된 매장입니다: " + ", ".join(f"{x['name']} ({x.get('region')})" for x in known[:5]))
+        ss.lookup_note = ("info", "이미 등록된 매장입니다: " + ", ".join(f"{x['name']} ({place_text(x)})" for x in known[:5]))
         return
     is_url = bool(re.match(r"^(https?://)?[^\s/]+\.[^\s/]{2,}(/\S*)?$", query))
     url = query if is_url else ""
@@ -1736,8 +1743,9 @@ def lookup_store(query: str) -> None:
 
 def add_store(found: dict, branch: dict | None, region: str) -> None:
     name = found["name"] + (f" {branch['name']}" if branch else "")
-    is_eve = found["kind"] == "eve"
-    branch_id = branch["id"] if branch else (found.get("branch") or "1")
+    is_eve = found["kind"] in timetable.LIVE_KINDS
+    link = timetable.make_sync(found, branch["id"] if branch else found.get("branch")) if is_eve else None
+    branch_id = link["branch"] if link else ""
     seed = f"{found['base']}|{branch_id if is_eve else name}"
     for x in dataset.get("stores", []):
         sync = x.get("sync") or {}
@@ -1753,8 +1761,8 @@ def add_store(found: dict, branch: dict | None, region: str) -> None:
         "address": None,
         "lat": None,
         "lng": None,
-        "booking_url": f"{found['base']}/reservation?branch={branch_id}" if is_eve else found["url"],
-        "sync": {"kind": "eve", "base": found["base"], "branch": branch_id} if is_eve else None,
+        "booking_url": timetable.booking_url(link) if link else found["url"],
+        "sync": link,
     }
     if is_eve:
         themes, errors = timetable.load_store(store, [], trip_dates(), today_kst())
@@ -1920,7 +1928,7 @@ def usage() -> None:
 - 🟢 **예약 가능**: 매장 예약 페이지에서 지금 비어 있는 시각입니다. 30분마다 새로 확인합니다.
 - 🕒 **같은 요일 기준**: 아직 예약이 열리지 않은 날은 열려 있는 같은 요일의 시간표를 씁니다.
 - 📋 **저장된 시간표**: 자동 조회가 안 되는 매장은 사람이 확인해 둔 시간표를 씁니다.
-- ✍️ **직접 입력**: 자동 조회가 안 되는 매장은 시간표를 적거나 예약 화면 캡처를 올려 채울 수 있습니다. 예약이 찼는지는 매장에서 확인하세요.
+- ✍️ **직접 입력**: 자동 조회가 안 되는 매장은 시간표를 적거나 시간표 화면 캡처를 올려 채울 수 있습니다. 예약이 찼는지는 매장에서 확인하세요.
 - 🚫 **비울 시간**: 날짜마다 식사나 다른 약속 시간을 넣으면 그 시간과 겹치는 테마를 잡지 않습니다.
 - 🚶 **이동시간**: 직접 확인한 값, 카카오맵 경로, 직선거리 추정 순서로 씁니다. 가까운 거리는 대중교통을 골라도 도보로 표시합니다.
 - ⚡ **패기**: 제한시간보다 일찍 끝낼 자신이 있는 테마에만 고르는 선택 사항입니다. 담은 테마를 눌러 정합니다.
@@ -2020,13 +2028,14 @@ def admin_catalog() -> None:
         if (not region or (x.get("region") or "기타") == region) and (area is None or class_of(x)[1] == area) and all(w in text for w in words) and (not only_todo or todo.get(x["id"])):
             stores.append(x)
     bulk_sites(stores)
+    bulk_load(stores, by_store)
     st.markdown(f"**🏠 매장 {len(stores)}곳** · 이름을 누르면 고칠 수 있어요")
     if not stores:
         st.info("조건에 맞는 매장이 없습니다.")
     for x in stores[:80]:
         sid, items = x["id"], by_store.get(x["id"], [])
         opened = ss.get("catalog_open") == sid
-        facts = [f"{x.get('region') or '기타'} {store_area(x)}", "🔄 자동" if timetable.is_live(x) else "✍️ 직접", f"테마 {len(items)}개"] + ([f"✏️ 채울 것 {todo[sid]}개"] if todo.get(sid) else [])
+        facts = [place_text(x), "🔄 자동" if timetable.is_live(x) else "✍️ 직접", f"테마 {len(items)}개"] + ([f"✏️ 채울 것 {todo[sid]}개"] if todo.get(sid) else [])
         if st.button(f"{'🔽' if opened else '🏠'} **{plain(x['name'])}**  \n{plain(' · '.join(facts))}", key=f"cat_{sid}", width="stretch"):
             ss.catalog_open = None if opened else sid
             st.rerun()
@@ -2097,10 +2106,10 @@ def theme_adder(store: dict, themes: list[dict]) -> None:
                 with st.spinner("🌐 사이트를 읽는 중입니다"):
                     read_into_table(sid, lambda key, model: site_reader.read(url, key, model))
                 st.rerun()
-            files = st.file_uploader("📷 예약 화면 캡처 (여러 장 가능)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"add_photo_{sid}_{ss.get('table_version', 0)}")
-            if files and st.button(f"📷 사진 {min(len(files), 5)}장 읽기", key=f"add_photo_read_{sid}"):
+            files = st.file_uploader(f"📷 시간표 화면 캡처 ({MAX_SHOTS}장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"add_photo_{sid}_{ss.get('table_version', 0)}")
+            if files and st.button(f"📷 사진 {min(len(files), MAX_SHOTS)}장 읽기", key=f"add_photo_read_{sid}"):
                 with st.spinner("📷 사진을 읽는 중입니다"):
-                    for file in files[:5]:
+                    for file in files[:MAX_SHOTS]:
                         read_into_table(sid, lambda key, model, file=file: [{**r, "times": sorted({*r["times"], *r["closed"]})} for r in read_photo.read(file.getvalue(), key, model)])
                 st.rerun()
             pasted = st.text_area("📝 글 붙여넣기", key=f"add_text_{sid}_{ss.get('table_version', 0)}", max_chars=8000, height=80, placeholder="예약 페이지에서 테마와 시간이 적힌 글을 복사해 넣어 주세요")
@@ -2206,7 +2215,7 @@ def search_site(store: dict) -> tuple[str | None, tuple[str, str]]:
     return hit["url"], ("success", f"🌐 '{plain(hit['title'])}' 사이트를 찾았습니다. 맞는 매장인지 열어 보고 저장해 주세요.")
 
 
-MAX_FIND = 15   # 한 번에 찾아볼 매장 수
+MAX_FIND = 30   # 한 번에 찾아볼 매장 수
 
 
 def load_new_themes(store: dict) -> int:
@@ -2271,6 +2280,151 @@ def bulk_sites(stores: list[dict]) -> None:
             st.caption(f"못 찾은 매장 {len(missed)}곳: " + ", ".join(plain(n) for n in missed[:15]) + (" 등" if len(missed) > 15 else ""))
 
 
+MAX_LOAD, MAX_AI_LOAD = 40, 10   # 한 번 눌러서 읽을 매장 수(자동 / AI)
+
+
+def connect(store: dict) -> dict:
+    """매장 하나의 예약 시스템을 알아내고 테마를 읽는다. 저장은 하지 않는다. {"state", "text", "sync", "themes", "rows", "branches"}"""
+    out: dict = {"state": "fail", "text": "", "sync": None, "themes": [], "rows": [], "branches": []}
+    try:
+        if not timetable.is_live(store):
+            found = timetable.inspect_url(store["booking_url"])
+            if found["kind"] not in timetable.LIVE_KINDS:
+                return {**out, "state": "ai", "text": "자동으로 읽을 수 없는 사이트"}
+            branch = found["branch"] or (sites.pick_branch(store["name"], found["branches"]) if found["branches"] else "")
+            if branch is None:
+                return {**out, "state": "branch", "text": "지점을 골라 주세요", "branches": [{"name": b["name"], "sync": timetable.make_sync(found, b["id"])} for b in found["branches"]]}
+            out["sync"] = timetable.make_sync(found, branch)
+            store = {**store, "sync": out["sync"], "booking_url": timetable.booking_url(out["sync"])}
+        saved, days = saved_themes(store["id"]), [today_kst() + timedelta(days=i) for i in (3, 5)]   # 평일과 주말의 시간표가 다를 수 있다
+        themes, errors = timetable.load_store(store, saved, days, today_kst())
+        out["themes"], out["rows"] = timetable.to_record(themes), timetable.without_minutes(store, saved, days, today_kst())
+        if out["themes"] or out["rows"]:
+            return {**out, "state": "ok", "text": f"테마 {len(out['themes'])}개" + (f", 몇 분인지 적을 테마 {len(out['rows'])}개" if out["rows"] else "")}
+        return {**out, "text": errors[0] if errors else "열린 시간표가 없습니다."}
+    except timetable.TimetableError as exc:
+        return {**out, "text": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - 매장 한 곳의 문제로 나머지를 멈추지 않는다
+        print(f"[app] 매장 불러오기 실패: {type(exc).__name__}: {exc}")
+        return {**out, "text": "사이트를 읽지 못했습니다."}
+
+
+def bulk_load(stores: list[dict], by_store: dict[str, list[dict]]) -> None:
+    """등록된 매장의 테마와 시간표를 한꺼번에 불러온다."""
+    ready = [x for x in stores if x.get("booking_url") and not by_store.get(x["id"])]   # 테마가 아직 없는 매장
+    done: dict = ss.setdefault("load_hits", {})
+    if not ready and not done and not ss.get("load_rows"):
+        return
+    todo = [x for x in ready if x["id"] not in done and not timetable.is_naver(x["booking_url"])]
+    naver = [x for x in ready if timetable.is_naver(x["booking_url"])]
+    bare = sum(1 for x in stores if not x.get("booking_url") and not by_store.get(x["id"]))
+    with st.expander(f"📥 테마·시간표 한꺼번에 불러오기 · 테마 없는 매장 {len(ready) + bare}곳", expanded=bool(done or ss.get("load_rows"))):
+        st.caption("공식 사이트가 저장된 매장을 차례로 열어 봅니다. 앱이 아는 예약 시스템이면 테마를 바로 넣고, 그 뒤로는 날짜마다 시간표를 자동으로 읽습니다. AI 사용량은 들지 않습니다." + (f" 사이트가 없는 매장 {bare}곳은 위에서 사이트를 먼저 찾아 저장하세요." if bare else ""))
+        if todo and st.button(f"📥 {min(len(todo), MAX_LOAD)}곳 불러오기" + (f" (남은 매장 {len(todo)}곳)" if len(todo) > MAX_LOAD else ""), key="load_all", type="primary", width="stretch"):
+            batch, hits = todo[:MAX_LOAD], {}
+            bar = st.progress(0.0, "📥 매장 사이트를 읽는 중입니다")
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                jobs = {pool.submit(connect, x): x["id"] for x in batch}
+                for i, job in enumerate(as_completed(jobs), 1):
+                    hits[jobs[job]] = job.result()
+                    bar.progress(i / len(batch), f"📥 {i}/{len(batch)}곳을 읽었습니다")
+            keep_loaded(hits)
+        if naver:
+            st.caption(f"🟢 네이버 예약 매장 {len(naver)}곳은 자동으로 읽을 수 없습니다. 매장을 열어 시간표 화면을 캡처해 주세요: " + ", ".join(plain(x["name"]) for x in naver[:10]))
+        names = {x["id"]: x for x in dataset.get("stores", [])}
+        groups = {k: [sid for sid, h in done.items() if h["state"] == k and sid in names] for k in ("ok", "branch", "ai", "fail")}
+        if groups["ok"]:
+            st.success(f"✅ 자동 연결 {len(groups['ok'])}곳: " + ", ".join(f"{plain(names[s]['name'])}({done[s]['text']})" for s in groups["ok"][:20]) + (" 등" if len(groups["ok"]) > 20 else ""))
+        for sid in groups["branch"][:10]:
+            options = done[sid]["branches"]
+            pick = st.selectbox(f"📍 {names[sid]['name']}: 어느 지점인가요?", range(len(options)), index=None, format_func=lambda i, o=options: o[i]["name"], placeholder="지점을 골라 주세요", key=f"load_branch_{sid}")
+            if pick is not None and st.button("📥 이 지점으로 불러오기", key=f"load_branch_go_{sid}"):
+                sync = options[pick]["sync"]
+                hit = connect({**names[sid], "sync": sync, "booking_url": timetable.booking_url(sync)})
+                keep_loaded({sid: {**hit, "sync": sync}})
+        if groups["ai"]:
+            waiting = [s for s in groups["ai"] if not done[s].get("asked")]
+            st.markdown(f"**🤖 앱이 모르는 예약 시스템 {len(groups['ai'])}곳**: " + ", ".join(plain(names[s]["name"]) for s in groups["ai"][:20]))
+            if waiting and has_ai_key() and st.button(f"🤖 {min(len(waiting), MAX_AI_LOAD)}곳은 AI로 사이트 글 읽어 보기", key="load_ai", help="매장마다 AI를 한 번씩 씁니다. 읽은 값은 아래 표에서 확인하고 저장해야 쓰입니다."):
+                read_sites([names[s] for s in waiting[:MAX_AI_LOAD]])
+            st.caption("AI로도 못 읽으면 매장을 열어 시간표 화면을 캡처해 주세요.")
+        if groups["fail"]:
+            st.caption(f"⚠️ 못 읽은 매장 {len(groups['fail'])}곳: " + ", ".join(f"{plain(names[s]['name'])}({plain(done[s]['text'])})" for s in groups["fail"][:15]))
+        if done and st.button("🔄 못 읽은 매장 다시 하기", key="load_reset", type="tertiary"):
+            ss.load_hits = {s: h for s, h in done.items() if h["state"] == "ok"}
+            st.rerun()
+        loaded_table(names)
+
+
+def keep_loaded(hits: dict[str, dict]) -> None:
+    """읽은 결과를 저장한다. 소요시간이 없는 테마는 표에서 채운 뒤 저장한다."""
+    infos = {sid: {"sync": h["sync"], "booking_url": timetable.booking_url(h["sync"])} for sid, h in hits.items() if h["sync"]}
+    themes = [t for h in hits.values() for t in h["themes"]]
+
+    def save() -> None:
+        if infos:
+            store_obj.save_stores_info(infos)
+        store_obj.record_themes(themes)
+        ss.load_hits = {**ss.load_hits, **{sid: {k: h[k] for k in ("state", "text", "branches")} for sid, h in hits.items()}}
+        ss.load_rows = {**ss.get("load_rows", {}), **{sid: h["rows"] for sid, h in hits.items() if h["rows"]}}
+        ss.table_version = ss.get("table_version", 0) + 1
+
+    ok = sum(h["state"] == "ok" for h in hits.values())
+    save_or_warn(save, f"매장 {ok}곳에서 테마 {len(themes)}개를 불러왔습니다.")
+
+
+def read_sites(items: list[dict]) -> None:
+    rows, asked = {}, {}
+    bar = st.progress(0.0, "🤖 사이트 글을 읽는 중입니다")
+    for i, x in enumerate(items, 1):
+        key = ai_key()
+        if not key:
+            st.warning("오늘 앱 전체의 AI 사용 횟수를 다 썼습니다.")
+            break
+        try:
+            found = site_reader.read(x["booking_url"], key, str(secrets.get("GEMINI_MODEL") or "") or None)
+        except (ai_client.AIError, timetable.TimetableError) as exc:
+            print(f"[app] AI 사이트 읽기 실패: {str(exc)[:60]}")
+            found = []
+        found = [r for r in found if r["times"]]   # 시각이 없으면 일정에 쓸 수 없다
+        asked[x["id"]] = {**ss.load_hits[x["id"]], "asked": True, **({} if found else {"state": "fail", "text": "AI로도 시간표를 찾지 못했습니다"})}
+        if found:
+            rows[x["id"]] = found
+        bar.progress(i / len(items), f"🤖 {i}/{len(items)}곳을 읽었습니다")
+    ss.load_hits, ss.load_rows = {**ss.load_hits, **asked}, {**ss.get("load_rows", {}), **rows}
+    ss.table_version = ss.get("table_version", 0) + 1
+    st.rerun()
+
+
+def loaded_table(names: dict[str, dict]) -> None:
+    """확인이 필요한 테마들. 몇 분인지 적고 체크한 것만 저장한다."""
+    flat = [(names[sid], r) for sid, rows in ss.get("load_rows", {}).items() if sid in names for r in rows]
+    if not flat:
+        return
+    st.markdown(f"**✏️ 확인이 필요한 테마 {len(flat)}개** · 소요시간을 채우고 저장하세요")
+    table = st.data_editor(
+        [{"저장": True, "매장": x["name"], "테마": r["name"], "소요(분)": r["duration_min"], "시작 시각": ", ".join(r["times"])} for x, r in flat],
+        key=f"load_table_{ss.get('table_version', 0)}", hide_index=True, width="stretch", num_rows="fixed", disabled=["매장", "테마"],
+        column_config={"저장": st.column_config.CheckboxColumn(width="small"), "소요(분)": st.column_config.NumberColumn(min_value=10, max_value=300, step=5), "시작 시각": st.column_config.TextColumn(max_chars=300, width="medium")},
+    )
+    new, left = [], {}
+    for (x, r), v in zip(flat, table):
+        times, bad = timetable.read_times(cell(v["시작 시각"]) or "")
+        if cell(v["저장"]) and cell(v["소요(분)"]) and times and not bad:
+            theme = {**timetable.blank_theme(x, r["name"]), "time_slots": times, "duration_min": int(v["소요(분)"]), "checked_at": today_kst().isoformat(), "genre": r.get("genre"), "min_players": r.get("min_players"), "max_players": r.get("max_players")}
+            new.append({**theme, **({"price_per_person": int(r["price"]), "price_unknown": False} if r.get("price") else {})})
+        elif cell(v["저장"]):   # 아직 못 채운 것은 남겨 두고, 체크를 푼 것은 지운다
+            left.setdefault(x["id"], []).append({**r, "duration_min": cell(v["소요(분)"]) and int(v["소요(분)"])})
+    if st.button(f"💾 다 채운 테마 {len(new)}개 저장", key="load_save", type="primary", width="stretch", disabled=not new):
+
+        def save() -> None:
+            store_obj.record_themes(new)
+            ss.load_rows = left
+            ss.table_version = ss.get("table_version", 0) + 1
+
+        save_or_warn(save, f"테마 {len(new)}개를 저장했습니다.")
+
+
 def catalog_store_form(store: dict) -> None:
     sid = store["id"]
     note = f"cs_note_{sid}"
@@ -2291,7 +2445,7 @@ def catalog_store_form(store: dict) -> None:
         options = class_options()
         place = st.selectbox("분류", options, index=options.index(class_of(store)), format_func=region_tools.label, key=f"cs_class_{sid}", help="목록은 🗺️ 지역 탭에서 고칠 수 있습니다.")
         address = st.text_input("주소", value=store.get("address") or "", key=f"cs_address_{sid}", max_chars=100, help="이동시간을 계산할 때 씁니다.")
-        url = st.text_input("공식 사이트 · 예약 페이지 (네이버 예약 링크도 가능)", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 주소에 지점 번호(?branch=3)까지 넣어 주세요.")
+        url = st.text_input("공식 사이트 · 예약 페이지 (네이버 예약 링크도 가능)", key=f"cs_url_{sid}", max_chars=200, help="지점이 여러 곳이면 저장할 때 매장 이름으로 지점을 고릅니다. 못 고르면 지점 주소를 알려 드립니다.")
         saved = st.form_submit_button("💾 매장 정보 저장")
     if not saved:
         return
@@ -2303,18 +2457,20 @@ def catalog_store_form(store: dict) -> None:
     if url and url != (store.get("booking_url") or ""):   # 주소가 바뀌면 자동 조회가 되는 곳인지 다시 본다
         with st.spinner("🔎 사이트를 확인하는 중입니다"):
             found, _ = read_site(url)
-        if found and found["kind"] == "eve":
-            if len(found["branches"]) > 1 and not found["branch"]:
-                st.warning("지점이 여러 곳인 사이트입니다. 지점 번호까지 들어간 주소를 넣어 주세요: " + ", ".join(f"{b['name']} ?branch={b['id']}" for b in found["branches"][:10]))
+        if found and found["kind"] in timetable.LIVE_KINDS:
+            branch = found["branch"] or (sites.pick_branch(name, found["branches"]) if found["branches"] else "")
+            if branch is None:
+                st.warning("지점이 여러 곳인 사이트입니다. 아래에서 이 매장의 지점 주소를 복사해 넣어 주세요.")
+                st.code("\n".join(f"{b['name']}: {timetable.booking_url(timetable.make_sync(found, b['id']))}" for b in found["branches"][:15]), language=None)
                 return
-            info["sync"] = {"kind": "eve", "base": found["base"], "branch": found["branch"] or (found["branches"][0]["id"] if found["branches"] else "1")}
+            info["sync"] = timetable.make_sync(found, branch)
         else:
             info["sync"] = {"kind": "none"}
 
     def save() -> None:
         ss[note] = None
         store_obj.save_store_info(sid, info)
-        if (info.get("sync") or {}).get("kind") == "eve":
+        if (info.get("sync") or {}).get("kind") in timetable.LIVE_KINDS:
             load_new_themes({**store, **info})
         if place != class_of(store):
             store_obj.save_layout(region_map, {sid: {"region": place[0], "area": place[1]}})
@@ -2363,18 +2519,18 @@ def register_panel(key: str, name: str = "", region: str | None = None, area: st
         with st.spinner("🔎 사이트를 확인하는 중입니다"):
             site, _ = read_site(typed_url)
     sync = None
-    if site and site["kind"] == "eve":
-        branch_id = (branch or {}).get("id") or site["branch"] or (site["branches"][0]["id"] if len(site["branches"]) == 1 else None if site["branches"] else "1")
+    if site and site["kind"] in timetable.LIVE_KINDS:
+        branch_id = (branch or {}).get("id") or site["branch"] or (sites.pick_branch(typed_name, site["branches"]) if site["branches"] else "")
         if branch_id is None:
             ss[f"rp_found_{key}"] = {"asked": typed_url, "branches": site["branches"]}
             ss[note] = ("info", "지점이 여러 곳입니다. 지점을 고르고 다시 등록해 주세요.")
             st.rerun()
-        sync = {"kind": "eve", "base": site["base"], "branch": str(branch_id)}
+        sync = timetable.make_sync(site, branch_id)
     seed = f"{sync['base']}|{sync['branch']}" if sync else f"manual|{picked}|{timetable._norm(typed_name)}"
     store = {
         "id": "store_" + hashlib.sha256(seed.encode()).hexdigest()[:10],
         "name": typed_name.strip(), "region": picked, "area": picked_area or None, "district": None, "address": typed_address.strip() or None, "lat": None, "lng": None,
-        "booking_url": f"{sync['base']}/reservation?branch={sync['branch']}" if sync else typed_url or None, "sync": sync,
+        "booking_url": timetable.booking_url(sync) if sync else typed_url or None, "sync": sync,
     }
     same = next((x for x in dataset.get("stores", []) if x["id"] == store["id"] or (sync and (x.get("sync") or {}).get("base") == sync["base"] and str((x.get("sync") or {}).get("branch")) == sync["branch"])), None)
     if same and same["id"] not in ss.temp_stores:

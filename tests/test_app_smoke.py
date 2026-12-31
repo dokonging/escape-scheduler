@@ -697,7 +697,7 @@ def test_link_only_submission_can_be_registered(data_dir: Path, monkeypatch: pyt
     sid = json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["id"]
     k = f"s{sid}"
     assert at.text_input(key=f"rp_url_{k}").value == "https://new.example" and at.text_input(key=f"rp_name_{k}").value == ""
-    at.text_input(key=f"rp_name_{k}").set_value("새방탈출 부산")
+    at.text_input(key=f"rp_name_{k}").set_value("새방탈출 신규점")
     at.selectbox(key=f"rp_region_{k}").set_value("부산")
     run(at)
     at.button(key=f"rp_save_{k}").click()
@@ -708,7 +708,7 @@ def test_link_only_submission_can_be_registered(data_dir: Path, monkeypatch: pyt
     at.button(key=f"rp_save_{k}").click()
     run(at)
     data = json.loads((data_dir / "themes.json").read_text(encoding="utf-8"))
-    store = next(x for x in data["stores"] if x["name"] == "새방탈출 부산")
+    store = next(x for x in data["stores"] if x["name"] == "새방탈출 신규점")
     assert store["sync"] == {"kind": "eve", "base": "https://new.example", "branch": "4"} and any(t["store_id"] == store["id"] for t in data["themes"])
     assert json.loads((data_dir / "submissions.json").read_text(encoding="utf-8"))[0]["status"] == "approved"
 
@@ -828,7 +828,7 @@ def test_missing_theme_asks_for_its_timetable():
     at.session_state["need_sheet"] = [{"store_id": None, "name": "없던테마"}]
     run(at)
     assert any("시간표가 필요한 테마: 없던테마" in i.value for i in at.info)
-    give_sheet(at, "플러스이스케이프 · 대구", SHEET)
+    give_sheet(at, "플러스이스케이프 · 대구 > 동구", SHEET)
     assert at.checkbox(key="sheet_want_0_1").value and not at.checkbox(key="sheet_want_0_0").value   # 찾던 테마만 미리 체크한다
     take_sheet(at)
     assert at.session_state["need_sheet"] == []
@@ -838,7 +838,7 @@ def test_missing_theme_asks_for_its_timetable():
 
 
 def test_given_timetable_beats_another_days_timetable():
-    at = give_sheet(start("당일치기"), "서울이스케이프룸 대구 동성로점 · 대구", "접견 75분 09:10")
+    at = give_sheet(start("당일치기"), "서울이스케이프룸 대구 동성로점 · 대구 > 동성로", "접견 75분 09:10")
     take_sheet(at)
     assert list(at.session_state["cart"]) and len(at.session_state["cart"]) == 1
     at.button(key="run_btn").click()
@@ -851,7 +851,48 @@ def test_theme_without_timetable_is_asked_for(monkeypatch: pytest.MonkeyPatch):
     at = start("당일치기")
     ask(at, "루나빌리지 하고 싶어")
     assert at.session_state["need_sheet"] == [{"store_id": "plus_escape", "name": "루나빌리지"}]
-    assert any("시간표 넣기" in text for _, text in bubbles(at)) and at.selectbox(key="sheet_store_1").value == "플러스이스케이프 · 대구"
+    assert any("시간표 넣기" in text for _, text in bubbles(at)) and at.selectbox(key="sheet_store_1").value == "플러스이스케이프 · 대구 > 동구"
+
+
+def test_admin_loads_themes_of_registered_stores(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):
+    st_ = storage.LocalStorage(data_dir)
+    urls = {"자동": "https://auto.example/", "지점모름": "https://two.example/", "모르는곳": "https://etc.example/", "네이버": "https://naver.me/x"}
+    st_.add_stores([{"id": f"s{i}", "name": n, "region": "경기", "area": "수원", "booking_url": u} for i, (n, u) in enumerate(urls.items())])
+    live = {"kind": "sinbi", "name": "x", "path": "/layout/res/home.php", "go": "rev.make", "url": "", "branch": None}
+
+    def inspect(url, get=None):
+        assert "naver" not in url
+        if "auto" in url:
+            return {**live, "base": "https://auto.example", "branches": []}
+        if "two" in url:
+            return {**live, "base": "https://two.example", "branches": [{"id": "1", "name": "1호점"}, {"id": "2", "name": "2호점"}]}
+        return {"kind": "text", "name": "x", "base": "", "url": url, "text": ""}
+
+    def fetch(sync, target, today, get=None):
+        items = [("매화", 65), ("시간없음", None)] if "auto" in sync["base"] else [("둘째", 60)]
+        return {"date": target.isoformat(), "source_date": target.isoformat(), "kind": "live", "themes": [{"ext_id": None, "name": n, "genre": None, "duration_min": m, "min_players": 2, "max_players": 4, "fear_level": None, "difficulty": None, "slots": [{"time": "11:40", "available": False}, {"time": "13:05", "available": True}]} for n, m in items]}
+
+    monkeypatch.setattr(timetable, "inspect_url", inspect)
+    monkeypatch.setattr(timetable, "fetch_eve", fetch)
+    at = admin_catalog()
+    at.button(key="load_all").click()
+    run(at)
+    data = lambda: storage.LocalStorage(data_dir).dataset()  # noqa: E731
+    mine = lambda: {t["name"]: t for t in data()["themes"] if t["store_id"] in ("s0", "s1")}  # noqa: E731
+    assert set(mine()) == {"매화"} and mine()["매화"]["time_slots"] == ["11:40", "13:05"]
+    assert next(x for x in data()["stores"] if x["id"] == "s0")["sync"]["kind"] == "sinbi"
+    assert any("모르는곳" in m.value for m in at.markdown) and any("네이버" in c.value for c in at.caption)
+    tables["load_table"] = set_row("시간없음", **{"소요(분)": 70})
+    run(at)
+    at.button(key="load_save").click()
+    run(at)
+    tables.clear()
+    assert mine()["시간없음"]["duration_min"] == 70
+    at.selectbox(key="load_branch_s1").set_value(1)
+    run(at)
+    at.button(key="load_branch_go_s1").click()
+    run(at)
+    assert "둘째" in mine() and next(x for x in data()["stores"] if x["id"] == "s1")["sync"]["branch"] == "2"
 
 
 def test_admin_finds_sites_in_bulk(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):

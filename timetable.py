@@ -1,7 +1,7 @@
 """timetable.py — 매장 공식 예약 페이지에서 시간표를 읽어 온다.
 
 원칙
-- 이용자가 매장을 열거나 등록할 때만 조회한다(일괄 수집 없음). 결과는 app.py 에서 캐시한다.
+- 이용자가 매장을 열거나, 운영진이 등록된 매장의 테마를 불러올 때만 조회한다(정기 수집 없음). 결과는 30분 동안 다시 쓴다.
 - robots.txt 가 막은 경로는 조회하지 않는다. 다른 방탈출 정보 서비스는 대상이 아니다.
 - 입력 URL 은 공인 IP 의 http/https 만 허용한다(내부망 접근 차단). 리다이렉트도 매번 다시 검사한다.
 
@@ -27,6 +27,8 @@ from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
+
+import sinbi
 
 USER_AGENT = "escape-scheduler/1.0 (+https://github.com/dokonging/escape-scheduler)"
 TIMEOUT_S = 8
@@ -227,6 +229,26 @@ def reference_dates(target: date, today: date) -> list[date]:
     return out
 
 
+LIVE_KINDS = ("eve", "sinbi")   # 날짜별 시간표를 읽을 줄 아는 예약 시스템
+
+
+def make_sync(info: dict[str, Any], branch: Any = None) -> dict[str, Any]:
+    """inspect_url 결과와 지점 번호 → 매장에 저장할 조회 정보."""
+    if info["kind"] == "sinbi":
+        return {"kind": "sinbi", "base": info["base"], "path": info["path"], "go": info["go"], "branch": str(branch or "")}
+    return {"kind": "eve", "base": info["base"], "branch": str(branch or "1")}
+
+
+def booking_url(sync: dict[str, Any], day: str = "") -> str:
+    """이 지점의 예약 화면 주소."""
+    if sync["kind"] == "sinbi":
+        query = {"go": sync["go"], "s_zizum": sync["branch"], "rev_days": day}
+        return f"{sync['base']}{sync['path']}?" + urlencode({k: v for k, v in query.items() if v})
+    if day:
+        return f"{sync['base']}/reservation?" + urlencode({"branch": sync["branch"], "theme": "", "date": day})
+    return f"{sync['base']}/reservation?branch={sync['branch']}"
+
+
 def fetch_eve(sync: dict[str, Any], target: date, today: date, get: Callable[[str], tuple[str, str]] = fetch_page) -> dict[str, Any]:
     """한 매장의 하루 시간표.
 
@@ -234,9 +256,8 @@ def fetch_eve(sync: dict[str, Any], target: date, today: date, get: Callable[[st
     """
 
     def ask(d: date) -> dict[str, Any] | None:
-        query = urlencode({"branch": sync["branch"], "theme": "", "date": d.isoformat()})
-        _, html = get(f"{sync['base']}/reservation?{query}")
-        page = parse_eve(html)
+        _, html = get(booking_url(sync, d.isoformat()))
+        page = sinbi.parse(html) if sync["kind"] == "sinbi" else parse_eve(html)
         same_branch = page["branch"] in (None, "", str(sync["branch"]))
         return page if page["themes"] and page["date"] == d.isoformat() and same_branch else None
 
@@ -369,7 +390,7 @@ def to_record(themes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def is_live(store: dict[str, Any]) -> bool:
     """예약 페이지에서 시간표를 자동으로 읽을 수 있는 매장인지."""
-    return (store.get("sync") or {}).get("kind") == "eve"
+    return (store.get("sync") or {}).get("kind") in LIVE_KINDS
 
 
 def read_times(text: str) -> tuple[list[str], list[str]]:
@@ -479,7 +500,7 @@ def merge_themes(store: dict[str, Any], saved: list[dict[str, Any]], results: di
 def load_store(store: dict[str, Any], saved: list[dict[str, Any]], days: list[date], today: date) -> tuple[list[dict[str, Any]], list[str]]:
     """매장의 테마와 날짜별 시간표. (테마 목록, 조회 실패 사유) 를 돌려준다."""
     sync = store.get("sync") or {}
-    if sync.get("kind") != "eve":
+    if not is_live(store):
         return [{**t, "slot_source": {d.isoformat(): {"kind": "saved"} for d in days}} for t in saved], []
     results: dict[str, dict[str, Any] | None] = {}
     errors: list[str] = []
@@ -490,6 +511,21 @@ def load_store(store: dict[str, Any], saved: list[dict[str, Any]], days: list[da
             results[d.isoformat()] = None
             errors.append(str(exc))
     return merge_themes(store, saved, results), list(dict.fromkeys(errors))
+
+
+def without_minutes(store: dict[str, Any], saved: list[dict[str, Any]], days: list[date], today: date) -> list[dict[str, Any]]:
+    """예약 화면에 소요시간이 없어 목록에 넣지 못한 테마들. 운영진이 몇 분인지 적으면 쓸 수 있다."""
+    known, out = {_norm(t["name"]) for t in saved}, {}
+    for d in days if is_live(store) else []:
+        try:
+            themes = day_timetable(store["sync"], d, today)["themes"]
+        except TimetableError:
+            continue
+        for t in themes:
+            if not t["duration_min"] and _norm(t["name"]) not in known:
+                row = out.setdefault(_norm(t["name"]), {**{k: t[k] for k in ("name", "genre", "duration_min", "min_players", "max_players")}, "price": None, "times": []})
+                row["times"] = sorted({*row["times"], *(s["time"] for s in t["slots"])})
+    return list(out.values())
 
 
 def load_stores(jobs: list[tuple[dict[str, Any], list[dict[str, Any]]]], days: list[date], today: date) -> dict[str, tuple[list[dict[str, Any]], list[str]]]:
@@ -506,19 +542,24 @@ def inspect_url(url: str, get: Callable[[str], tuple[str, str]] = fetch_page) ->
     if "://" not in url:
         url = "https://" + url.strip()
     final, html = get(url)
-    if not is_eve(html):
+    known = lambda page: is_eve(page) or sinbi.is_page(page)  # noqa: E731
+    if not known(html):
         soup = BeautifulSoup(html, "html.parser")
         host = urlsplit(final).netloc
+        links = []
         for a in soup.select("a[href]"):
             link = urljoin(final, a["href"]).split("#")[0]
-            is_booking = re.search(r"reserv|booking", link, re.I) or "예약" in a.get_text()
-            if urlsplit(link).netloc == host and link != final and is_booking and not re.search(r"confirm|lookup|cancel", link):
-                try:
-                    final2, html2 = get(link)
-                except TimetableError:
-                    break
-                final, html = final2, html2
-                break
+            is_booking = re.search(r"reserv|booking|go=rev\.ma", link, re.I) or "예약" in a.get_text()
+            if urlsplit(link).netloc == host and link != final and is_booking and not re.search(r"confirm|lookup|cancel|rev\.login|rev\.guide|make\.input", link):
+                links.append(link)
+        links.sort(key=lambda u: not re.search(r"go=rev\.ma(?:ke|in)$", u))
+        if not links and re.search(r"home\.php|/layout/|sinbiweb", html):   # 첫 화면이 안내 페이지뿐인 신비웹 사이트
+            links = [f"{urlsplit(final).scheme}://{host}{sinbi.PATH}?go=rev.make"]
+        for link in links[:1]:
+            try:
+                final, html = get(link)
+            except TimetableError:
+                pass
     parts = urlsplit(final)
     soup = BeautifulSoup(html, "html.parser")
     title = re.split(r"\s*[:|\-]\s*", soup.title.get_text(strip=True))[0] if soup.title else parts.netloc
@@ -532,6 +573,10 @@ def inspect_url(url: str, get: Callable[[str], tuple[str, str]] = fetch_page) ->
             "branch": (parse_qs(urlsplit(url).query).get("branch") or [None])[0],
             "branches": page["branches"],
         }
+    if sinbi.is_page(html):
+        page = sinbi.parse(html)
+        asked = (parse_qs(urlsplit(url).query).get("s_zizum") or [None])[0]
+        return {"kind": "sinbi", "name": title, "base": f"{parts.scheme}://{parts.netloc}", "path": parts.path, "go": sinbi.page_of(final, html), "url": final, "branch": asked, "branches": page["branches"]}
     for tag in soup(["script", "style", "noscript", "svg"]):
         tag.decompose()
     text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
