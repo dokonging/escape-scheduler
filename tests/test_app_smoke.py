@@ -780,12 +780,14 @@ def test_old_rest_names_are_shown_as_one(data_dir: Path, tables: dict):
 SHEET = "접견 75분 10:30, 12:00\n없던테마 60분 14:00, 오후 5시 30분"
 
 
-def give_sheet(at: AppTest, store: str, text: str, region: str | None = None) -> AppTest:
+def give_sheet(at: AppTest, region: str, store: str, text: str) -> AppTest:
     no = at.session_state["sheet_no"]
-    at.session_state[f"sheet_store_{no}"] = store
+    assert not any(str(x.key).startswith("sheet_store_") for x in at.selectbox)   # 지역을 골라야 매장 칸이 나온다
+    at.session_state[f"sheet_region_{no}"] = region
     run(at)
-    if region:
-        at.selectbox(key=f"sheet_region_{no}").set_value(region)
+    assert all(f"· {region}" in o for o in at.selectbox(key=f"sheet_store_{no}_{region}").options)
+    at.session_state[f"sheet_store_{no}_{region}"] = store
+    run(at)
     at.text_area(key=f"sheet_text_{no}").set_value(text)
     run(at)
     at.button(key="sheet_read").click()
@@ -809,7 +811,7 @@ def test_chat_plans_with_given_timetable(monkeypatch: pytest.MonkeyPatch):
         return ws
 
     monkeypatch.setattr(element_tree.Selectbox, "_widget_state", property(typed))
-    at = give_sheet(run(AppTest.from_file(APP, default_timeout=60)), "처음보는방탈출 홍대점", SHEET, "서울")
+    at = give_sheet(run(AppTest.from_file(APP, default_timeout=60)), "서울", "처음보는방탈출 홍대점", SHEET)
     assert at.session_state["cart"] == {} and at.text_input(key="sheet_times_0_1").value == "14:00, 17:30"   # 확인하기 전에는 담지 않는다
     take_sheet(at)
     assert any("하나 이상 체크" in w.value for w in at.warning)
@@ -828,7 +830,7 @@ def test_missing_theme_asks_for_its_timetable():
     at.session_state["need_sheet"] = [{"store_id": None, "name": "없던테마"}]
     run(at)
     assert any("시간표가 필요한 테마: 없던테마" in i.value for i in at.info)
-    give_sheet(at, "플러스이스케이프 · 대구 > 동구", SHEET)
+    give_sheet(at, "대구", "플러스이스케이프 · 대구 > 동구", SHEET)
     assert at.checkbox(key="sheet_want_0_1").value and not at.checkbox(key="sheet_want_0_0").value   # 찾던 테마만 미리 체크한다
     take_sheet(at)
     assert at.session_state["need_sheet"] == []
@@ -838,7 +840,7 @@ def test_missing_theme_asks_for_its_timetable():
 
 
 def test_given_timetable_beats_another_days_timetable():
-    at = give_sheet(start("당일치기"), "서울이스케이프룸 대구 동성로점 · 대구 > 동성로", "접견 75분 09:10")
+    at = give_sheet(start("당일치기"), "대구", "서울이스케이프룸 대구 동성로점 · 대구 > 동성로", "접견 75분 09:10")
     take_sheet(at)
     assert list(at.session_state["cart"]) and len(at.session_state["cart"]) == 1
     at.button(key="run_btn").click()
@@ -851,7 +853,7 @@ def test_theme_without_timetable_is_asked_for(monkeypatch: pytest.MonkeyPatch):
     at = start("당일치기")
     ask(at, "루나빌리지 하고 싶어")
     assert at.session_state["need_sheet"] == [{"store_id": "plus_escape", "name": "루나빌리지"}]
-    assert any("시간표 넣기" in text for _, text in bubbles(at)) and at.selectbox(key="sheet_store_1").value == "플러스이스케이프 · 대구 > 동구"
+    assert any("시간표 넣기" in text for _, text in bubbles(at)) and at.selectbox(key="sheet_store_1_대구").value == "플러스이스케이프 · 대구 > 동구"
 
 
 def test_admin_loads_themes_of_registered_stores(data_dir: Path, tables: dict, monkeypatch: pytest.MonkeyPatch):

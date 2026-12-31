@@ -1416,24 +1416,30 @@ def sheet_panel() -> None:
         else:
             st.caption("하고 싶은 테마의 시간표 화면을 캡처해서 올리거나 시간표를 적어 주세요. 매장마다 한 번씩 넣으면 됩니다.")
         no = ss.sheet_no
-        labels = {f"{x['name']} · {place_text(x)}": x["id"] for x in sorted(dataset.get("stores", []), key=lambda x: (place_text(x), str(x.get("name"))))}
-        first = next((i for i, sid in enumerate(labels.values()) if need and sid == need[0]["store_id"]), None)
-        picked = st.selectbox("🏠 어느 매장인가요?", list(labels), index=first, placeholder="매장 이름을 검색하거나 새로 적어 주세요", accept_new_options=True, key=f"sheet_store_{no}")
-        name, region = re.sub(r"\s+", " ", str(picked or "")).strip()[:60], None
+        first = stores_by_id.get(need[0]["store_id"]) if need else None   # 시간표가 필요한 매장을 이미 알면 미리 골라 둔다
+        region = st.pills("📍 어느 지역인가요?", region_options, default=class_of(first)[0] if first else None, key=f"sheet_region_{no}")
+        if not region:
+            st.caption("지역을 고르면 매장을 검색할 수 있어요.")
+            return
+        found = sorted((x for x in dataset.get("stores", []) if class_of(x)[0] == region), key=lambda x: (store_area(x) == REST, store_area(x), str(x.get("name"))))
+        labels = {f"{x['name']} · {place_text(x)}": x["id"] for x in found}
+        index = list(labels.values()).index(first["id"]) if first and first["id"] in labels.values() else None
+        # 지역마다 다른 칸을 써야 앞 지역에서 고른 매장이 새 매장 이름으로 남지 않는다
+        picked = st.selectbox(f"🏠 어느 매장인가요? ({region} {len(labels)}곳)", list(labels), index=index, placeholder="매장 이름이나 동네로 검색하세요. 없으면 새로 적어 주세요", accept_new_options=True, key=f"sheet_store_{no}_{region}")
+        name = re.sub(r"\s+", " ", str(picked or "")).strip()[:60]
         if name and picked not in labels:
-            guess = guess_region(name)
-            region = st.selectbox("📍 처음 보는 매장이에요. 어느 지역인가요?", region_options, index=region_options.index(guess) if guess in region_options else None, placeholder="지역을 골라 주세요", key=f"sheet_region_{no}")
+            st.caption(f"🆕 처음 보는 매장이에요. {region} 매장으로 이번 일정에만 씁니다.")
         files = st.file_uploader(f"📷 시간표 화면 캡처 (매장마다 {MAX_SHOTS}장까지)", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=8, key=f"sheet_files_{no}") if has_ai_key() else []
         text = st.text_area("✍️ 글로 적기", key=f"sheet_text_{no}", max_chars=MAX_SHEET, height=90, placeholder="접견 75분 10:30, 12:00, 13:30\n잉카 60분 11:00, 14:20")
         if has_ai_key():
             st.caption(PHOTO_CAPTION)
-        ready = bool(name and (picked in labels or region) and (files or text.strip()))
+        ready = bool(name and (files or text.strip()))
         if st.button("🔎 시간표 읽기", type="primary", width="stretch", key="sheet_read", disabled=not ready):
             with st.spinner("🔎 시간표를 읽는 중입니다"):
                 rows, closed, problem = read_files((files or [])[:MAX_SHOTS], text)
             if rows:
                 note = f"테마 {len(rows)}개를 읽었어요. 맞는지 확인해 주세요." + (f" 마감으로 보이는 시각 {closed}개는 뺐어요." if closed else "") + (f" {problem}" if problem else "")
-                ss.sheet = {"store_id": labels.get(picked), "name": name if region else stores_by_id[labels[picked]]["name"], "region": region, "rows": rows, "note": note}
+                ss.sheet = {"store_id": labels.get(picked), "name": stores_by_id[labels[picked]]["name"] if picked in labels else name, "region": region, "rows": rows, "note": note}
                 st.rerun()
             st.warning(problem or "시간표를 찾지 못했습니다. 테마 이름과 시각이 함께 보이게 캡처하거나 글로 적어 주세요.")
 
