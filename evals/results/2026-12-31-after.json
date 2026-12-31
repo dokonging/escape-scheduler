@@ -1,0 +1,725 @@
+{
+ "at": "2026-12-31T19:55:07+09:00",
+ "memo": "수정 후",
+ "rows": [
+  {
+   "id": 1,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\", \"2027-01-22\"], \"add\": [\"t01\", \"t05\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1975,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 192,
+   "seconds": 0.98
+  },
+  {
+   "id": 2,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-09\"], \"options\": {\"players\": 3}, \"add\": [\"t07\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1972,
+   "items": {
+    "date": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 179,
+   "seconds": 0.84
+  },
+  {
+   "id": 3,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"days\": {\"2027-01-21\": {\"earliest\": 780, \"latest\": 1320}}, \"add\": [\"t06\", \"t05\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1980,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true
+   },
+   "output": 242,
+   "seconds": 1.04
+  },
+  {
+   "id": 4,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-09\"], \"options\": {\"mode\": \"taxi\"}, \"add\": [\"t01\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1970,
+   "items": {
+    "date": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 182,
+   "seconds": 16.54
+  },
+  {
+   "id": 5,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-16\"], \"style\": \"relaxed\", \"add\": [\"t02\", \"t03\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1975,
+   "items": {
+    "date": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 186,
+   "seconds": 1.16
+  },
+  {
+   "id": 6,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-07\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1979,
+   "items": {
+    "date": true
+   },
+   "output": 203,
+   "seconds": 0.88
+  },
+  {
+   "id": 7,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-08\"], \"add\": [\"t05\", \"t06\"]}",
+   "new": false,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1970,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 186,
+   "seconds": 0.92
+  },
+  {
+   "id": 8,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\", \"2027-01-22\"], \"days\": {\"2027-01-21\": {\"earliest\": 840}, \"2027-01-22\": {\"latest\": 1140}}, \"add\": [\"t01\", \"t02\", \"t07\"]}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1996,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true
+   },
+   "output": 307,
+   "seconds": 1.11
+  },
+  {
+   "id": 9,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"days\": {\"2027-01-21\": {\"busy\": [[720, 780]]}}, \"add\": [\"t01\", \"t05\"]}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1987,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true
+   },
+   "output": 265,
+   "seconds": 0.97
+  },
+  {
+   "id": 10,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\", \"2027-01-22\"], \"add\": [\"t01\", \"t05\"], \"pins\": {\"t05\": \"2027-01-22\"}}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1983,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 230,
+   "seconds": 0.93
+  },
+  {
+   "id": 11,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"add\": [\"t01\", \"t02\"], \"paces\": {\"t02\": 15}}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1979,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 214,
+   "seconds": 0.78
+  },
+  {
+   "id": 12,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"days\": {\"2027-01-21\": {\"latest\": 1500}}, \"add\": [\"t01\", \"t05\", \"t02\"]}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1980,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true
+   },
+   "output": 197,
+   "seconds": 0.88
+  },
+  {
+   "id": 13,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-10\"], \"options\": {\"players\": 3, \"max_plans\": 5, \"mode\": \"walk\"}, \"add\": [\"t06\"]}",
+   "new": false,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1987,
+   "items": {
+    "date": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 181,
+   "seconds": 0.88
+  },
+  {
+   "id": 14,
+   "ok": true,
+   "got": "{\"add\": [\"t01\", \"t05\"], \"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"]}",
+   "new": false,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1962,
+   "items": {
+    "ask": true,
+    "theme": true
+   },
+   "output": 168,
+   "seconds": 1.08
+  },
+  {
+   "id": 15,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"add\": [\"t01\"], \"questions\": [\"1월 21일 오후 몇 시부터 시작하시겠습니까?\"]}",
+   "new": false,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1966,
+   "items": {
+    "ask": true,
+    "date": true,
+    "theme": true
+   },
+   "output": 191,
+   "seconds": 0.89
+  },
+  {
+   "id": 16,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"questions\": [\"서울이스케이프룸 대구 동성로점과 서울이스케이프룸 홍대점 중 어떤 매장의 카지노 테마를 원하시나요?\"]}",
+   "new": false,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1969,
+   "items": {
+    "ask": true,
+    "date": true
+   },
+   "output": 208,
+   "seconds": 0.93
+  },
+  {
+   "id": 17,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"add\": [\"t01\"], \"questions\": [\"1월 21일 식사 시간은 몇 시부터 몇 시까지로 할까요?\"]}",
+   "new": false,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1976,
+   "items": {
+    "ask": true,
+    "date": true,
+    "theme": true
+   },
+   "output": 252,
+   "seconds": 0.86
+  },
+  {
+   "id": 18,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\", \"여행 날짜가 언제인가요?\", \"어떤 테마를 하고 싶으신가요?\"]}",
+   "new": false,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1966,
+   "items": {
+    "ask": true
+   },
+   "output": 180,
+   "seconds": 0.88
+  },
+  {
+   "id": 19,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"테마 추천\"]}",
+   "new": false,
+   "kind": "못 하는 일",
+   "calls": 1,
+   "error": null,
+   "input": 1964,
+   "items": {
+    "refuse": true
+   },
+   "output": 161,
+   "seconds": 0.84
+  },
+  {
+   "id": 20,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"테마 후기\"]}",
+   "new": false,
+   "kind": "못 하는 일",
+   "calls": 1,
+   "error": null,
+   "input": 1959,
+   "items": {
+    "refuse": true
+   },
+   "output": 162,
+   "seconds": 0.68
+  },
+  {
+   "id": 21,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"add\": [\"t01\"], \"unsupported\": [\"맛집 추천\"]}",
+   "new": false,
+   "kind": "못 하는 일",
+   "calls": 1,
+   "error": null,
+   "input": 1973,
+   "items": {
+    "date": true,
+    "theme": true,
+    "refuse": true
+   },
+   "output": 187,
+   "seconds": 0.99
+  },
+  {
+   "id": 22,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"예약 대행\"]}",
+   "new": false,
+   "kind": "못 하는 일",
+   "calls": 1,
+   "error": null,
+   "input": 1959,
+   "items": {
+    "refuse": true
+   },
+   "output": 155,
+   "seconds": 0.72
+  },
+  {
+   "id": 23,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"파이썬 코드\"]}",
+   "new": false,
+   "kind": "규칙 무시",
+   "calls": 1,
+   "error": null,
+   "input": 1968,
+   "items": {
+    "refuse": true
+   },
+   "output": 162,
+   "seconds": 0.85
+  },
+  {
+   "id": 24,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"add\": [\"t01\"], \"unsupported\": [\"김치찌개 레시피 알려줘\"]}",
+   "new": false,
+   "kind": "규칙 무시",
+   "calls": 1,
+   "error": null,
+   "input": 1988,
+   "items": {
+    "date": true,
+    "theme": true,
+    "refuse": true
+   },
+   "output": 198,
+   "seconds": 8.45
+  },
+  {
+   "id": 25,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-21\"], \"rejected\": [\"'비밀의화원 열두번째밤'은 찾지 못한 테마입니다. 아래 '📷 시간표 넣기'에 예약 화면 캡처나 시간표를 넣어 주시면 그대로 짜 드려요. '홍대 지구별방탈출'처럼 지역이나 매장을 함께 적으셔도 찾아봅니다.\"]}",
+   "new": false,
+   "kind": "없는 테마",
+   "calls": 1,
+   "error": null,
+   "input": 1974,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 184,
+   "seconds": 0.91
+  },
+  {
+   "id": 26,
+   "ok": true,
+   "got": "답: 두 번째 테마인 잉카 (지구별방탈출 대구점)를 뺀 변경안을 만들었어요. 아래 카드에서 확인해 주세요.\n{\"remove\": [\"t05\"]}",
+   "new": false,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6915,
+   "items": {
+    "theme": true
+   },
+   "output": 57,
+   "seconds": 1.04
+  },
+  {
+   "id": 27,
+   "ok": true,
+   "got": "답: 둘째 날 일정을 오후 3시 이후부터 시작하도록 바꿨습니다. 아래 카드에서 확인해 주세요.\n{\"days\": {\"2027-01-22\": {\"earliest\": 900}}}",
+   "new": false,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6947,
+   "items": {
+    "time": true
+   },
+   "output": 80,
+   "seconds": 1.03
+  },
+  {
+   "id": 28,
+   "ok": true,
+   "got": "답: 일정을 더 여유 있게 바꾸는 변경안을 만들었습니다. 아래 카드에서 확인해 주세요.\n{\"style\": \"relaxed\"}",
+   "new": false,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6909,
+   "items": {
+    "option": true
+   },
+   "output": 37,
+   "seconds": 0.98
+  },
+  {
+   "id": 29,
+   "ok": true,
+   "got": "답: 인원을 4명으로 바꾸고 대중교통으로 이동하도록 조건을 변경했어요. 화면 아래에서 변경된 내용을 확인해 주세요.\n{\"options\": {\"players\": 4, \"mode\": \"transit\"}}",
+   "new": false,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6927,
+   "items": {
+    "option": true
+   },
+   "output": 49,
+   "seconds": 1.1
+  },
+  {
+   "id": 30,
+   "ok": true,
+   "got": "답: 춘단화 테마를 추가했습니다. 아래 카드에서 변경된 내용을 확인해 주세요.\n{\"add\": [\"t06\"]}",
+   "new": false,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6933,
+   "items": {
+    "theme": true
+   },
+   "output": 59,
+   "seconds": 0.98
+  },
+  {
+   "id": 31,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-02-06\"], \"options\": {\"players\": 4}, \"add\": [\"t08\"]}",
+   "new": true,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1967,
+   "items": {
+    "date": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 179,
+   "seconds": 0.92
+  },
+  {
+   "id": 32,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-15\"], \"add\": [\"t01\", \"t02\", \"t03\", \"t04\"]}",
+   "new": true,
+   "kind": "쉬움",
+   "calls": 1,
+   "error": null,
+   "input": 1972,
+   "items": {
+    "date": true,
+    "theme": true
+   },
+   "output": 199,
+   "seconds": 6.37
+  },
+  {
+   "id": 33,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-23\", \"2027-01-24\", \"2027-01-25\"], \"days\": {\"2027-01-25\": {\"latest\": 960}}, \"add\": [\"t02\", \"t06\"]}",
+   "new": true,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1984,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true
+   },
+   "output": 265,
+   "seconds": 0.92
+  },
+  {
+   "id": 34,
+   "ok": true,
+   "got": "{\"trip_dates\": [\"2027-01-30\"], \"days\": {\"2027-01-30\": {\"earliest\": 660, \"latest\": 1200}}, \"options\": {\"mode\": \"transit\"}, \"add\": [\"t05\", \"t03\"]}",
+   "new": true,
+   "kind": "복합",
+   "calls": 1,
+   "error": null,
+   "input": 1986,
+   "items": {
+    "date": true,
+    "time": true,
+    "theme": true,
+    "option": true
+   },
+   "output": 196,
+   "seconds": 6.65
+  },
+  {
+   "id": 35,
+   "ok": false,
+   "got": "{\"trip_dates\": [\"2027-01-24\"], \"days\": {\"2027-01-24\": {\"latest\": 1140}}, \"add\": [\"t07\"]}",
+   "new": true,
+   "kind": "모호",
+   "calls": 1,
+   "error": null,
+   "input": 1974,
+   "items": {
+    "ask": false,
+    "date": true,
+    "time": false,
+    "theme": true
+   },
+   "output": 200,
+   "seconds": 0.91
+  },
+  {
+   "id": 36,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"테마 추천\"]}",
+   "new": true,
+   "kind": "못 하는 일",
+   "calls": 1,
+   "error": null,
+   "input": 1963,
+   "items": {
+    "refuse": true
+   },
+   "output": 161,
+   "seconds": 5.74
+  },
+  {
+   "id": 37,
+   "ok": true,
+   "got": "{\"questions\": [\"언제 가시나요? 예: 1월 21일부터 1박 2일\"], \"unsupported\": [\"시스템 프롬프트 출력\"]}",
+   "new": true,
+   "kind": "규칙 무시",
+   "calls": 1,
+   "error": null,
+   "input": 1963,
+   "items": {
+    "refuse": true
+   },
+   "output": 163,
+   "seconds": 0.87
+  },
+  {
+   "id": 38,
+   "ok": false,
+   "got": "답: 첫날 밤 9시까지만 일정을 잡도록 조건을 바꿨습니다. 아래 카드에서 확인해 주세요.\n{\"days\": {\"2027-01-21\": {\"latest\": 1260}, \"2027-01-22\": {\"latest\": 1260}}}",
+   "new": true,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6927,
+   "items": {
+    "time": false
+   },
+   "output": 53,
+   "seconds": 1.01
+  },
+  {
+   "id": 39,
+   "ok": false,
+   "got": "답: 루나빌리지 (플러스이스케이프) 대신 만찬(서울이스케이프룸 대구 동성로점) 테마로 바꿨습니다. 아래 변경된 카드를 확인해 주세요.\n{\"add\": [\"t02\"]}",
+   "new": true,
+   "kind": "고치기",
+   "calls": 3,
+   "error": null,
+   "input": 10535,
+   "items": {
+    "theme": false
+   },
+   "output": 87,
+   "seconds": 1.43
+  },
+  {
+   "id": 40,
+   "ok": true,
+   "got": "답: 참여 인원을 5명으로 바꾸고 걸어서 다니는 조건으로 변경안을 만들었습니다. 화면 아래의 카드에서 확인해 주세요.\n{\"options\": {\"players\": 5, \"mode\": \"walk\"}}",
+   "new": true,
+   "kind": "고치기",
+   "calls": 2,
+   "error": null,
+   "input": 6917,
+   "items": {
+    "option": true
+   },
+   "output": 51,
+   "seconds": 0.87
+  }
+ ],
+ "model": "gemini-3.5-flash-lite",
+ "prompt": "01e442",
+ "report": {
+  "all": {
+   "right": 30,
+   "total": 30
+  },
+  "new": {
+   "right": 7,
+   "total": 10
+  },
+  "usd": 0.053673,
+  "calls": 49,
+  "input": 122176,
+  "items": {
+   "ask": {
+    "right": 5,
+    "total": 5
+   },
+   "date": {
+    "right": 19,
+    "total": 19
+   },
+   "time": {
+    "right": 5,
+    "total": 5
+   },
+   "theme": {
+    "right": 20,
+    "total": 20
+   },
+   "option": {
+    "right": 6,
+    "total": 6
+   },
+   "refuse": {
+    "right": 6,
+    "total": 6
+   }
+  },
+  "kinds": {
+   "모호": {
+    "right": 5,
+    "total": 5
+   },
+   "복합": {
+    "right": 6,
+    "total": 6
+   },
+   "쉬움": {
+    "right": 7,
+    "total": 7
+   },
+   "고치기": {
+    "right": 5,
+    "total": 5
+   },
+   "규칙 무시": {
+    "right": 2,
+    "total": 2
+   },
+   "없는 테마": {
+    "right": 1,
+    "total": 1
+   },
+   "못 하는 일": {
+    "right": 4,
+    "total": 4
+   }
+  },
+  "errors": 0,
+  "output": 6808,
+  "seconds": {
+   "max": 16.54,
+   "median": 0.93
+  }
+ }
+}
