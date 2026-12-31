@@ -57,7 +57,9 @@ SYSTEM = """너는 방탈출 일정 앱의 도우미다. 이미 만든 일정을
 - 테마 이름은 상태에 적힌 대로 매장 이름을 괄호로 붙여 쓴다. 예: 잉카 (지구별방탈출 대구점)
 - "패기"는 그 테마를 일찍 끝낼 수 있다는 뜻이며 early_finish 에 테마마다 적는다. 어느 테마인지, 몇 분인지 모르면 묻는다. need_early 는 실제로 일찍 끝내야 하는 시간이다.
 - "더 여유 있게"는 style 을 relaxed 로, "더 빡빡하게"는 tight 로 바꾼다. 이미 그 값이면 시간대를 넓힐지, 테마를 뺄지 묻는다.
-- 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 시간은 days 에 적는다. 여행 날짜를 바꿀 때만 trip_dates 를 채운다.
+- "A 대신 B", "A 말고 B"는 A 를 excluded_theme_ids 에, B 를 selected_theme_ids 에 함께 적는다.
+- "저녁쯤"처럼 몇 시인지 알 수 없는 말은 시각을 정하지 말고 묻는다.
+- 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 시간은 days 에 그 날짜만 적는다. 여행 날짜를 바꿀 때만 trip_dates 를 채운다.
 - "확인 대기 중인 변경안"이 있으면, 새 요청에 그 내용까지 합쳐 change_conditions 를 부른다. 사용자가 취소한 부분만 뺀다.
 - 뜻이 여러 가지로 읽히면 도구를 쓰지 말고 한 문장으로 되묻는다.
 - 일정이 나오지 않으면 결과의 reason, infeasible, suggestions 만 근거로 이유를 말하고, 해결할 변경안을 하나 만들어 제안한다.
@@ -141,6 +143,7 @@ class Toolbox:
         self.ctx, self._describe, self._calculate, self._check = ctx, describe, calculate, check
         self.pending = pending          # 이미 화면에 떠 있는, 아직 확인하지 않은 변경안
         self.draft = pending
+        self.text = ""                  # 지금 답하는 요청
         self.notes: list[str] = []      # 받아들이지 않은 값과 되물을 내용(답에 꼭 덧붙인다)
         self.outputs: list[dict[str, Any]] = []
         self.declined = False           # 일정 짜기 밖의 요청이 있었다
@@ -166,7 +169,7 @@ class Toolbox:
         return {"count": len(found), "themes": found[:10]}
 
     def change(self, args: dict[str, Any]) -> dict[str, Any]:
-        draft = validate(args, self.ctx)
+        draft = request.tidy(validate(args, self.ctx), self.text, self.ctx, self.pending)
         self.notes = draft["questions"] + draft["rejected"]
         if has_changes(draft):
             self.draft = draft
@@ -241,6 +244,7 @@ def respond(
     근거 없는 숫자가 섞인 답은 버리고 계산 결과로 만든 요약을 쓴다. fallback 이 거짓이면 빈 글을 돌려준다.
     """
     prompt = build_chat_prompt(text[:MAX_INPUT], box.ctx, summary, history, base, box.pending)
+    box.text = text
     reply = client.run_tools(prompt, SYSTEM, TOOLS, box.execute, key, model, allow)
     if not box.outputs and _PROMISE.search(reply) and "?" not in reply:   # 바꾸겠다고 말만 하고 도구를 쓰지 않았다
         return _keep_promise(text, box, key, model, allow)
@@ -261,7 +265,7 @@ def _keep_promise(text: str, box: Toolbox, key: str, model: str | None, allow: C
     """요청에서 조건만 다시 읽어 실제 변경안을 만든다. 못 만들면 바꿨다고 하지 않는다."""
     if allow():
         ctx = request.preview(box.ctx, box.pending) if box.pending else box.ctx
-        draft = validate(client.generate_json(build_prompt(text, ctx), request.SYSTEM, SCHEMA, key, model), ctx)
+        draft = request.tidy(validate(client.generate_json(build_prompt(text, ctx), request.SYSTEM, SCHEMA, key, model), ctx), text, ctx)
         box.notes = draft["questions"] + draft["rejected"]
         if has_changes(draft):
             box.draft = request.merge(box.pending, draft, box.ctx["cart"], [d["date"] for d in box.ctx["trip"] or []]) if box.pending else draft

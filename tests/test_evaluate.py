@@ -32,7 +32,7 @@ def perfect(case):
 
 def test_thirty_cases_and_perfect_answers_pass():
     ids = {t["id"] for t in DATA["catalog"]}
-    assert len(CASE) == 40 and sum(bool(c.get("new")) for c in DATA["cases"]) == 10 and len({c["text"] for c in DATA["cases"]}) == 40
+    assert len(CASE) == 50 and sum(bool(c.get("new")) for c in DATA["cases"]) == 10 and len({c["text"] for c in DATA["cases"]}) == 50
     for case in DATA["cases"]:
         w = case["want"]
         assert set(w.get("add", [])) | set(w.get("remove", [])) | set(w.get("pins", {})) | set(w.get("paces", {})) <= ids
@@ -144,3 +144,44 @@ def test_new_cases_are_scored_apart():
     rows = [{"id": i, "new": i > 1, "kind": "쉬움", "ok": i != 2, "items": {}, "error": None, "seconds": 1, "calls": 1, "input": 0, "output": 0} for i in (1, 2, 3)]
     rep = evaluate.report(rows)
     assert rep["all"] == {"right": 1, "total": 1} and rep["new"] == {"right": 1, "total": 2}
+
+
+# --------------------------------------------------------------------------- 두 번째 평가의 새 문장에서 틀린 답
+def test_second_run_mistakes_are_fixed_by_code(monkeypatch):
+    def tool(args):
+        monkeypatch.setattr(client, "run_tools", lambda prompt, system, tools, execute, *a, **k: execute("change_conditions", args) and "바꿨습니다. 카드에서 확인해 주세요.")
+
+    tool({"every_day": {"earliest": None, "latest": "21:00"}})      # 첫날만 말했는데 둘째 날까지 바꿨다
+    assert evaluate.run_case(CASE[38], DATA, "key")["ok"]
+    tool({"selected_theme_ids": ["t02"]})                           # "대신"인데 원래 테마를 빼지 않았다
+    assert evaluate.run_case(CASE[39], DATA, "key")["ok"]
+    monkeypatch.setattr(client, "generate_json", lambda *a, **k: {"trip_dates": ["2027-01-24"], "every_day": {"earliest": None, "latest": "19:00"}, "selected_theme_ids": ["t07"]})
+    assert evaluate.run_case(CASE[35], DATA, "key")["ok"]           # "저녁쯤"을 19시로 정했다
+
+
+def tidy(text, state=26, pending=None, **raw):
+    ctx = evaluate.context(CASE[state], DATA)
+    return parse_request.tidy(parse_request.validate(raw, ctx), text, ctx, pending)
+
+
+def test_tidy_leaves_clear_requests_alone():
+    both = {"every_day": {"earliest": "13:00", "latest": None}}
+    assert set(tidy("오후 1시부터 할래", **both)["days"]) == {"2027-01-21", "2027-01-22"}
+    assert set(tidy("첫날은 오후 1시부터, 밤 10시까지", **both)["days"]) == {"2027-01-21", "2027-01-22"}   # 뒤 시각은 어느 날인지 알 수 없다
+    assert set(tidy("첫날이랑 둘째 날 모두 오후 1시부터", **both)["days"]) == {"2027-01-21", "2027-01-22"}
+    assert set(tidy("첫날과 둘째 날은 오후 1시부터", **both)["days"]) == {"2027-01-21", "2027-01-22"}
+    assert tidy("저녁 일곱 시까지", every_day={"earliest": None, "latest": "19:00"})["days"]
+    assert tidy("정오부터", every_day={"earliest": "12:00", "latest": None})["days"]
+    assert tidy("해결할 변경안을 만들어 줘", every_day={"earliest": "09:00", "latest": None})["days"]    # 앱이 AI 에게 부탁한 제안은 그대로 둔다
+
+
+def test_tidy_keeps_what_is_already_on_the_card():
+    waiting = {**parse_request.empty_draft(), "days": {"2027-01-22": {"earliest": 900}}}
+    out = tidy("첫날은 밤 9시까지", pending=waiting, days=[{"date": "2027-01-21", "earliest": None, "latest": "21:00"}, {"date": "2027-01-22", "earliest": "15:00", "latest": None}])
+    assert out["days"] == {"2027-01-21": {"latest": 1260}, "2027-01-22": {"earliest": 900}}
+
+
+def test_instead_removes_only_the_named_theme():
+    assert tidy("루나빌리지 말고 만찬", selected_theme_ids=["t02"])["remove"] == ["t07"]
+    assert tidy("버스 대신 택시", mode="taxi")["remove"] == []
+    assert tidy("팩토리 대신 만찬", selected_theme_ids=["t02"])["remove"] == []      # 담지 않은 테마

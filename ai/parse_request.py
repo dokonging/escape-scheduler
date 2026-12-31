@@ -69,7 +69,9 @@ SYSTEM = """너는 방탈출 일정 앱의 입력 도우미다. 사용자의 글
 - 오전/오후를 알 수 없는 시각도 묻는다. 단, 방탈출 시간으로 새벽이 부자연스러운 "1시부터"는 오후 1시로 본다.
 - 날짜는 달력을 보고 YYYY-MM-DD 로 적는다. "21일"처럼 달이 없으면 여행 날짜에 있는 21일, 없으면 앞으로 가장 가까운 21일이다. "다음 주"는 달력의 다음 주다.
 - 여행 날짜를 새로 정하거나 바꿀 때만 trip_dates 를 채운다. "1박 2일"이면 두 날짜를 모두 적는다.
-- 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 것은 days 에 적는다.
+- 날짜를 말하지 않은 시간은 every_day 에, 특정 날짜의 것은 days 에 그 날짜만 적는다. "첫날은 9시까지"면 다른 날은 적지 않는다.
+- "저녁쯤", "너무 늦지 않게"처럼 몇 시인지 알 수 없는 말은 시각을 정하지 말고 묻는다.
+- "A 대신 B", "A 말고 B"는 A 를 excluded_theme_ids 에, B 를 selected_theme_ids 에 적는다.
 - 식사, 카페, 다른 약속처럼 중간에 비울 시간은 busy 에 시작과 끝을 적는다. 이미 비워 둔 시간이 현재 설정에 있으면 남길 것까지 함께 적는다. 시작이나 끝을 말하지 않았으면 짐작하지 말고 missing_info 에서 묻는다. earliest, latest 는 하루의 처음과 끝일 때만 쓴다.
 - "패기"는 그 테마를 일찍 끝낼 수 있다는 뜻이며 early_finish 에 테마마다 적는다. 어느 테마인지, 몇 분인지 말하지 않았으면 묻는다. 패기를 없애면 0 이다.
 - 일정 스타일(style)은 바쁜 일정(tight)과 여유로운 일정(relaxed) 두 가지다. 기준은 스타일 기준에 적혀 있다.
@@ -504,15 +506,53 @@ def fill_dates(raw: dict[str, Any], text: str, ctx: dict[str, Any]) -> dict[str,
     return {**raw, "trip_dates": _rule_dates(text, ctx["today"])}
 
 
-def keep_said_themes(draft: dict[str, Any], text: str, ctx: dict[str, Any]) -> dict[str, Any]:
-    """테마를 이미 담아 두고 '입졸'이라고만 했으면, 말하지 않은 테마를 AI 가 더 담지 못하게 한다."""
-    if not ctx["cart"] or "입졸" not in text or not draft["add"]:
-        return draft
-    norm = lambda v: re.sub(r"[^0-9a-z가-힣]", "", str(v or "").lower())  # noqa: E731
-    words = [w for w in map(norm, text.split()) if len(w) >= 2 and w not in ("방탈출", "이스케이프", "입졸")]
+_flat = lambda v: re.sub(r"[^0-9a-z가-힣]", "", str(v or "").lower())  # noqa: E731
+_CLOCK_SAID = re.compile(r"\d{1,2}\s?시|\d{1,2}:\d{2}|정오|자정|(?:열두|열한|열|한|두|세|네|다섯|여섯|일곱|여덟|아홉)\s?시")
+_PART_OF_DAY = re.compile(r"아침|오전|점심|낮|오후|저녁|밤|새벽")
+_EVERY_DAY = re.compile(r"매일|모든\s?날|날마다|이틀\s?다|둘\s?다|사흘|전부|모두|다\s?같이")
+
+
+def _said_days(clause: str, dates: list[str]) -> set[str]:
+    """'첫날', '둘째 날', '2일차', '마지막 날'이 가리키는 여행 날짜."""
+    order = [(r"첫\s?날|첫째\s?날|1\s?일차", 0), (r"둘째\s?날|이튿날|2\s?일차", 1), (r"셋째\s?날|3\s?일차", 2), (r"마지막\s?날", len(dates) - 1)]
+    return {dates[i] for pattern, i in order if 0 <= i < len(dates) and re.search(pattern, clause)}
+
+
+def tidy(draft: dict[str, Any], text: str, ctx: dict[str, Any], pending: dict[str, Any] | None = None) -> dict[str, Any]:
+    """AI 가 말하지 않은 것까지 바꾸거나 말한 것을 빠뜨렸을 때 글을 보고 바로잡는다. 확실할 때만 손대고, ``pending``(이미 카드에 있는 변경안)은 건드리지 않는다."""
+    out = {**draft, "days": {d: dict(w) for d, w in draft["days"].items()}, "add": list(draft["add"]), "remove": list(draft["remove"]), "questions": list(draft["questions"])}
+    kept, flat = pending or empty_draft(), _flat(text)
     info = {t["id"]: t for t in ctx["catalog"]}
-    said = [t for t in draft["add"] if norm(info[t]["name"]) in norm(text) or any(w in norm(info[t]["store"]) for w in words)]
-    return {**draft, "add": said, "paces": {k: v for k, v in draft["paces"].items() if k in said or k in ctx["cart"]}, "pins": {k: v for k, v in draft["pins"].items() if k in said or k in ctx["cart"]}}
+
+    # "첫날은 밤 9시까지만": 시각을 말한 곳마다 날짜가 붙어 있으면 다른 날의 시간은 바꾸지 않는다
+    dates = out["trip_dates"] or [d["date"] for d in ctx["trip"] or []]
+    timed = [c for c in re.split(r"[.,!?\n]", text) if _CLOCK_SAID.search(c)]
+    days = [_said_days(c, dates) for c in timed]
+    if timed and all(days) and not _EVERY_DAY.search(text):
+        said = set().union(*days)
+        out["days"] = {d: w for d, w in ((d, w if d in said else kept["days"].get(d)) for d, w in out["days"].items()) if w}
+
+    # "저녁쯤엔": 몇 시인지 말하지 않았는데 AI 가 정한 시각은 버리고 묻는다
+    part = _PART_OF_DAY.search(text)
+    if part and not _CLOCK_SAID.search(text) and any(w != kept["days"].get(d) for d, w in out["days"].items()):
+        out["days"] = {d: dict(w) for d, w in kept["days"].items()}
+        if not out["questions"]:
+            out["questions"].append(f"'{part.group()}'은 몇 시로 할까요? 예: 저녁 7시까지")
+
+    # "루나빌리지 대신 만찬": 앞에 적은 테마는 뺀다
+    for tid in ctx["cart"]:
+        if tid in info and tid not in out["remove"] and re.search(re.escape(_flat(info[tid]["name"])) + r"(?:은|는|을|를|이|가)?(?:대신|말고|빼고)", flat):
+            out["remove"].append(tid)
+            out["add"] = [t for t in out["add"] if t != tid]
+
+    # 테마를 담아 두고 "입졸"이라고만 했으면 말하지 않은 테마는 더 담지 않는다
+    if ctx["cart"] and "입졸" in text:
+        words = [w for w in map(_flat, text.split()) if len(w) >= 2 and w not in ("방탈출", "이스케이프", "입졸")]
+        out["add"] = [t for t in out["add"] if t in kept["add"] or _flat(info[t]["name"]) in flat or any(w in _flat(info[t]["store"]) for w in words)]
+    chosen = (set(ctx["cart"]) | set(out["add"])) - set(out["remove"])
+    out["pins"] = {k: v for k, v in out["pins"].items() if k in chosen}
+    out["paces"] = {k: v for k, v in out["paces"].items() if k in chosen}
+    return out
 
 
 def parse_request(
@@ -527,7 +567,7 @@ def parse_request(
     try:
         raw = (generate or client.generate_json)(build_prompt(text, ctx), SYSTEM, SCHEMA, key, model)
         draft = validate(fill_dates(raw, text, ctx), ctx)
-        return keep_said_themes(draft, text, ctx), None
+        return tidy(draft, text, ctx), None
     except client.AIError as exc:
         draft = validate(_rules_raw(text, ctx), ctx)
         draft["source"] = "rules"

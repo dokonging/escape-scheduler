@@ -2118,7 +2118,7 @@ def eval_columns(runs: list[dict]) -> list[dict]:
     columns = [("규칙만 (AI 없음)", evaluate.report(eval_baseline(CODE_VERSION)))] + [(f"{r['at'][5:16].replace('-', '/').replace('T', ' ')} {r['memo']}".strip(), r["report"]) for r in runs]
     show = lambda value: {name: value(rep) for name, rep in columns}  # noqa: E731
     none = {"right": 0, "total": 0}
-    rows = [{"": "✅ 연습 30문장", **show(lambda x: evaluate.percent(x["all"]))}, {"": "🆕 새 문장 10개", **show(lambda x: evaluate.percent(x.get("new") or none))}]
+    rows = [{"": "✅ 연습 문장", **show(lambda x: evaluate.percent(x["all"]))}, {"": "🆕 새 문장 10개", **show(lambda x: evaluate.percent(x.get("new") or none))}]
     rows += [{"": f"항목 · {label}", **show(lambda x, k=k: evaluate.percent(x["items"].get(k) or none))} for k, label in evaluate.ITEMS.items()]
     rows += [{"": f"종류 · {k}", **show(lambda x, k=k: evaluate.percent(x["kinds"].get(k) or none))} for k in columns[0][1]["kinds"]]
     ai = lambda text: lambda x: text(x) if x["calls"] else "-"  # noqa: E731
@@ -2136,7 +2136,7 @@ def admin_eval() -> None:
     data = evaluate.load()
     cases = data["cases"]
     st.markdown(f"**🧪 요청 {len(cases)}문장으로 AI 채점하기**")
-    st.caption("쉬운 요청, 여러 조건이 섞인 요청, 모호한 요청, 못 하는 요청, 규칙을 무시하라는 요청이 섞여 있습니다. 정답은 미리 정해 두었고, 채점은 AI가 아니라 코드가 합니다. 앞의 30문장으로 앱을 고치고, 새 문장 10개로는 시험 문제에만 맞춘 것이 아닌지 확인합니다. 항목·종류 점수는 30문장 기준입니다.")
+    st.caption("쉬운 요청, 여러 조건이 섞인 요청, 모호한 요청, 못 하는 요청, 규칙을 무시하라는 요청이 섞여 있습니다. 정답은 미리 정해 두었고, 채점은 AI가 아니라 코드가 합니다. 연습 문장은 앱을 고칠 때 보고, 새 문장 10개로는 시험 문제에만 맞춘 것이 아닌지 확인합니다. 항목·종류 점수는 연습 문장 기준입니다.")
     model = str(secrets.get("GEMINI_MODEL") or "") or ai_client.DEFAULT_MODEL
     run = ss.get("eval_run")
     if run:
@@ -2152,7 +2152,7 @@ def admin_eval() -> None:
         st.info("`GEMINI_API_KEY` secret 을 넣으면 채점할 수 있습니다.")
     else:
         memo = st.text_input("이번 평가 이름", key="eval_memo", max_chars=20, placeholder="예: 고치기 전")
-        st.caption(f"4~7분 걸리고 AI를 50번 안팎으로 씁니다. 앱 전체의 하루 한도({MAX_AI_PER_DAY}번)에 포함됩니다. 모델: {model}")
+        st.caption(f"5~8분 걸리고 AI를 60번 안팎으로 씁니다. 앱 전체의 하루 한도({MAX_AI_PER_DAY}번)에 포함됩니다. 모델: {model}")
         if st.button("▶️ 평가 시작", key="eval_start", type="primary", width="stretch"):
             ss.eval_run = {"memo": memo.strip(), "rows": [], "next_at": 0.0}
             st.rerun()
